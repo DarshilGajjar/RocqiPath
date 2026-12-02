@@ -43,7 +43,7 @@ jobs:
         run: python -m pytest
 
       - name: Lint source and tests
-        run: ruff check src tests
+        run: ruff check src tests scripts/build_standalone.py
 
       - name: Build documentation
         if: matrix.python-version == '3.11'
