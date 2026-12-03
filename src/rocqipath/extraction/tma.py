@@ -346,7 +346,11 @@ def extract_stain_cores(
         core_dir.mkdir(parents=True, exist_ok=True)
 
         rel_box = {key: box[key] for key in ("rx", "ry", "rw", "rh")}
-        shape_metrics = {key: value for key, value in box.items() if key not in rel_box}
+        shape_metrics = {
+            key: value
+            for key, value in box.items()
+            if key not in rel_box and not key.startswith("_") and key != "polygon_relative"
+        }
         x = int(rel_box["rx"] * full_w)
         y = int(rel_box["ry"] * full_h)
         w = int(rel_box["rw"] * full_w)

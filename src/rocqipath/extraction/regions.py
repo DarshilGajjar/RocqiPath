@@ -31,6 +31,7 @@ __all__ = [
     "run_tissue_pipeline",
 ]
 
+import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Union
 from rocqipath.extraction.config import ExtractTissueConfig
@@ -47,6 +48,7 @@ from rocqipath.io.manifest import region_outputs_exist as _region_outputs_exist
 from rocqipath.io.manifest import write_region_manifest as _write_region_manifest
 from rocqipath.io.manifest import write_slide_manifest as _write_slide_manifest
 from rocqipath._internal.config_panel import print_config_panel
+from rocqipath.io.vips import apply_component_mask as _apply_component_mask
 from rocqipath.io.vips import resample_region as _resample_region
 
 try:
@@ -103,6 +105,19 @@ def _print_config_panel(cfg: ExtractTissueConfig, input_dir: str, output_dir: st
             ("Skip existing", str(cfg.skip_existing)),
         ],
     )
+
+
+def _is_masked_output(manifest_path: Path) -> bool:
+    """Whether an existing region was saved with its background whitened.
+
+    Stops ``skip_existing`` from keeping rectangular semantic crops written
+    before component masking existed.
+    """
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(manifest, dict) and manifest.get("background_outside_polygon") == "white"
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -190,7 +205,13 @@ def extract_tissue_regions(
         rdir = slide_dir
 
         rel_box = {key: box[key] for key in ("rx", "ry", "rw", "rh")}
-        shape_metrics = {key: value for key, value in box.items() if key not in rel_box}
+        component_mask = box.get("_component_mask")
+        polygon_relative = box.get("polygon_relative")
+        shape_metrics = {
+            key: value
+            for key, value in box.items()
+            if key not in rel_box and not key.startswith("_") and key != "polygon_relative"
+        }
         x = int(rel_box["rx"] * full_w)
         y = int(rel_box["ry"] * full_h)
         w = int(rel_box["rw"] * full_w)
@@ -201,7 +222,11 @@ def extract_tissue_regions(
         h = max(1, min(h, full_h - y))
         abs_box: Dict[str, int] = {"x": x, "y": y, "w": w, "h": h}
 
-        if cfg.skip_existing and _region_outputs_exist(rdir, tag):
+        if (
+            cfg.skip_existing
+            and _region_outputs_exist(rdir, tag)
+            and (component_mask is None or _is_masked_output(rdir / f"{tag}_manifest.json"))
+        ):
             logger.info(f"  SKIPPED  {tag}")
             status = "skipped_existing"
         else:
@@ -210,6 +235,8 @@ def extract_tissue_regions(
                 source_magnification=source_mag,
                 target_magnification=cfg.target_magnification,
             )
+            if component_mask is not None:
+                region = _apply_component_mask(region, component_mask)
             _save_tif(region, rdir / f"{tag}.tif", cfg)
             _save_preview(region, rdir / f"{tag}_preview.jpg", cfg.preview_scale)
             _write_region_manifest(
@@ -226,6 +253,12 @@ def extract_tissue_regions(
                     "source_magnification": source_mag,
                     "magnification_source": mag_source,
                     "output_magnification": cfg.target_magnification,
+                    **(
+                        {"background_outside_polygon": "white"}
+                        if component_mask is not None
+                        else {}
+                    ),
+                    **({"polygon_relative": polygon_relative} if polygon_relative else {}),
                     **({"shape_metrics": shape_metrics} if shape_metrics else {}),
                 },
             )
