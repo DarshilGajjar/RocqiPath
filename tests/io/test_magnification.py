@@ -110,3 +110,22 @@ class MagnificationPlanTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_mpp_fallback_ignores_uncalibrated_resolution() -> None:
+    """2540 um/px is an uncalibrated TIFF tag, not a 0.004x scan."""
+    from rocqipath.alignment.registrar import magnification_fallback
+
+    assert magnification_fallback({"openslide.mpp-x": "2540"}) is None
+    assert magnification_fallback({"openslide.mpp-x": "0.2527"}) == 40.0
+    assert magnification_fallback({"openslide.mpp-x": "2540"}, 20) == 20.0
+
+
+def test_resample_region_tags_output_resolution() -> None:
+    """Extracted regions carry the resolution of the magnification they are at."""
+    pyvips = pytest.importorskip("pyvips")
+    from rocqipath.io.vips import resample_region
+
+    region = pyvips.Image.black(100, 100, bands=3)  # xres defaults to 1 px/mm
+    out = resample_region(region, source_magnification=40, target_magnification=20)
+    assert (out.width, out.xres, out.yres) == (50, 2000.0, 2000.0)  # 0.5 um/px
