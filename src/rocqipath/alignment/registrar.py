@@ -87,7 +87,9 @@ from rocqipath.alignment.valis import (
 from rocqipath._internal.geometry import transform_coords
 
 
-def registrar_settings(config: AlignConfig, output_dir: Union[str, Path], item_name: Optional[str] = None) -> dict:
+def registrar_settings(
+    config: AlignConfig, output_dir: Union[str, Path], item_name: Optional[str] = None
+) -> dict:
     """Translate an `AlignConfig` into the settings a registrar reads.
 
     Parameters
@@ -126,6 +128,8 @@ STANDARD_OBJECTIVES = (1.0, 2.0, 2.5, 4.0, 5.0, 10.0, 20.0, 40.0, 60.0, 100.0)
 
 #: Relative distance within which a derived magnification is snapped.
 OBJECTIVE_SNAP_TOLERANCE = 0.05
+# Real microscopy pixel sizes; anything outside is an uncalibrated tag.
+MPP_PLAUSIBLE_RANGE = (0.05, 20.0)
 
 
 def magnification_fallback(properties, explicit=None):
@@ -160,7 +164,15 @@ def magnification_fallback(properties, explicit=None):
             mpp = float(raw)
         except (TypeError, ValueError):
             continue
-        if mpp <= 0:
+        if not MPP_PLAUSIBLE_RANGE[0] <= mpp <= MPP_PLAUSIBLE_RANGE[1]:
+            # Uncalibrated TIFF resolution tags (libvips' 1 px/mm default and
+            # similar) show up as hundreds or thousands of um/px: not a real scan.
+            logger.warning(
+                f"[ZOOM] Ignoring {key}={mpp:g} um/px: outside the plausible "
+                f"{MPP_PLAUSIBLE_RANGE[0]:g}-{MPP_PLAUSIBLE_RANGE[1]:g} um/px range "
+                "(uncalibrated resolution tag). Set reference_source_magnification / "
+                "moving_source_magnification if the slide has no objective-power."
+            )
             continue
 
         derived = 10.0 / mpp

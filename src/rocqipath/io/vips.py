@@ -62,14 +62,23 @@ def resample_region(
     source_magnification: float,
     target_magnification: float,
 ) -> Any:
-    """Resample a level-0 region to an exact physical magnification."""
+    """Resample a level-0 region to an exact physical magnification.
+
+    The result is tagged with the matching resolution (10 um/px == 1x, so
+    xres = 100 * magnification px/mm). Without this the TIFF keeps whatever the
+    source loader reported, often an uncalibrated default that OpenSlide later
+    reads as e.g. 2540 um/px, and alignment then derives a 0.004x slide.
+    """
     if target_magnification > source_magnification:
         raise ValueError(
             f"target_magnification ({target_magnification:g}x) exceeds "
             f"source_magnification ({source_magnification:g}x)"
         )
     scale = target_magnification / source_magnification
-    return region if math.isclose(scale, 1.0, rel_tol=1e-6) else region.resize(scale)
+    if not math.isclose(scale, 1.0, rel_tol=1e-6):
+        region = region.resize(scale)
+    pixels_per_mm = 100.0 * target_magnification
+    return region.copy(xres=pixels_per_mm, yres=pixels_per_mm)
 
 
 def apply_component_mask(region: Any, component_mask: Any) -> Any:
