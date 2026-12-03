@@ -72,6 +72,43 @@ def resample_region(
     return region if math.isclose(scale, 1.0, rel_tol=1e-6) else region.resize(scale)
 
 
+def apply_component_mask(region: Any, component_mask: Any) -> Any:
+    """Keep one semantic component and paint everything else white.
+
+    ``component_mask`` is the exact component inside its bounding box. It is
+    resized with nearest-neighbour sampling so it stays binary and never blends
+    pixels across the boundary; pixels inside the mask pass through unchanged.
+    """
+    import numpy as np
+    import pyvips
+
+    mask = np.ascontiguousarray(component_mask.astype(np.uint8))
+    if mask.ndim != 2 or mask.size == 0:
+        raise ValueError(f"Invalid component mask shape: {mask.shape}")
+    if not np.any(mask):
+        raise ValueError("Component mask is empty")
+
+    # Do NOT add .copy_memory(): new_from_memory only wraps the buffer and pyvips
+    # carries that reference through resize/crop/ifthenelse. copy_memory drops it,
+    # so the buffer can be freed while the lazy tiffsave graph still reads it
+    # (segfault with no Python traceback).
+    mask_vips = pyvips.Image.new_from_memory(
+        mask.tobytes(), mask.shape[1], mask.shape[0], 1, "uchar"
+    )
+    mask_vips = mask_vips.resize(
+        region.width / mask_vips.width,
+        vscale=region.height / mask_vips.height,
+        kernel="nearest",
+    )
+    # resize can be off by one pixel from float rounding: crop excess, pad missing.
+    mask_vips = mask_vips.crop(
+        0, 0, min(mask_vips.width, region.width), min(mask_vips.height, region.height)
+    )
+    if mask_vips.width != region.width or mask_vips.height != region.height:
+        mask_vips = mask_vips.embed(0, 0, region.width, region.height, extend="black")
+    return mask_vips.ifthenelse(region, [255] * region.bands)
+
+
 def rgb_ome_xml(
     width: int,
     height: int,
@@ -112,6 +149,7 @@ def rgb_ome_xml(
 
 
 __all__ = [
+    "apply_component_mask",
     "open_vips_pyramid_level",
     "resample_region",
     "rgb_ome_xml",

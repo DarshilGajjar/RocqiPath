@@ -147,7 +147,12 @@ def semantic_mask(path: Path, cfg: Any) -> np.ndarray:
 
 
 def semantic_regions(path: Path, cfg: Any, *, strict_circles: bool = False):
-    """Return normalized semantic boxes and rejected strict-circle candidates."""
+    """Return normalized semantic boxes and rejected strict-circle candidates.
+
+    Each box also carries ``polygon_relative`` (simplified outline in relative
+    slide coordinates) and ``_component_mask`` (exact component pixels inside
+    the box, uint8 0/255), used to whiten the background of saved regions.
+    """
     mask = semantic_mask(path, cfg)
     height, width = mask.shape
     contours, _hierarchy = cv2.findContours(
@@ -155,10 +160,13 @@ def semantic_regions(path: Path, cfg: Any, *, strict_circles: bool = False):
         cv2.RETR_EXTERNAL,
         cv2.CHAIN_APPROX_NONE,
     )
+    # External contour points lie on their component's pixels, so labels at a
+    # contour point identify the exact component (holes kept, neighbours excluded).
+    _count, labels = cv2.connectedComponents(mask.astype(np.uint8), connectivity=8)
     min_area = height * width * cfg.min_area_fraction
     candidates = [contour for contour in contours if cv2.contourArea(contour) >= min_area]
     median_area = float(np.median([cv2.contourArea(c) for c in candidates])) if candidates else 0.0
-    accepted: list[dict[str, float]] = []
+    accepted: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
 
     for contour in candidates:
@@ -172,12 +180,21 @@ def semantic_regions(path: Path, cfg: Any, *, strict_circles: bool = False):
             "solidity": float(area / hull_area if hull_area else 0.0),
             "relative_area": float(area / median_area if median_area else 0.0),
         }
+        px, py = contour[0][0]
+        component_mask = (labels[y : y + box_height, x : x + box_width] == labels[py, px]).astype(
+            np.uint8
+        ) * 255
+        simplified = cv2.approxPolyDP(contour, max(0.5, perimeter * 0.001), True)
         box = {
             "rx": x / width,
             "ry": y / height,
             "rw": box_width / width,
             "rh": box_height / height,
             **metrics,
+            "polygon_relative": [
+                [float(point[0][0] / width), float(point[0][1] / height)] for point in simplified
+            ],
+            "_component_mask": component_mask,
         }
         reasons = []
         if strict_circles:
@@ -192,6 +209,7 @@ def semantic_regions(path: Path, cfg: Any, *, strict_circles: bool = False):
             if x == 0 or y == 0 or x + box_width == width or y + box_height == height:
                 reasons.append("touches_border")
         if reasons:
+            box.pop("_component_mask")  # rejected boxes are written to JSON
             rejected.append({"box": box, "reasons": reasons})
         else:
             accepted.append(box)
