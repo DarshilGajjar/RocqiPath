@@ -1,11 +1,18 @@
-"""Plain-text console and progress helpers."""
+"""Plain-text console and progress helpers.
+
+Used by the workflows that report to the terminal directly; everything else
+goes through `rocqipath._internal.logging`. Messages are plain ``print`` calls,
+so they also read well in notebooks and log files. Errors go to
+stderr, and so do warnings once `rocqipath.set_log_level` was called.
+
+"""
 
 from __future__ import annotations
 
 import sys
-import time
-from contextlib import contextmanager
-from typing import Any, Generator, Iterable, Optional, Sequence
+from typing import Any, Iterable, Sequence
+
+from rocqipath._internal.logging import warnings_shown
 
 __all__ = [
     "print_banner",
@@ -17,76 +24,126 @@ __all__ = [
     "print_step",
     "print_summary_table",
     "print_warn",
-    "spinner",
-    "status_context",
     "track",
 ]
 
 _banner_printed = False
 
 
-def print_banner(force: bool = False) -> None:
+def print_banner() -> None:
     """Print the application name once per process."""
     global _banner_printed
-    if _banner_printed and not force:
+    if _banner_printed:
         return
     _banner_printed = True
     print("\nRocqiPath\n" + "=" * 72)
 
 
 def print_section(title: str) -> None:
-    """Print a section heading."""
+    """Print a section heading.
+
+    Args:
+        title (str):
+            Heading text; it is underlined with dashes of the same length.
+
+    """
     print(f"\n{title}\n" + "-" * len(title))
 
 
-def print_step(label: str, message: str = "", icon: str = "-") -> None:
-    """Print a labelled pipeline step."""
-    suffix = f" {message}" if message else ""
-    print(f"{icon} [{label}]{suffix}")
+def print_step(label: str, message: str) -> None:
+    """Print a labelled pipeline step.
+
+    Args:
+        label (str):
+            Short step name shown in brackets, e.g. ``RUN``.
+        message (str):
+            Text after the label.
+
+    """
+    print(f"- [{label}] {message}")
 
 
-def print_done(message: str, icon: str = "OK") -> None:
-    """Print a success message."""
-    print(f"{icon}: {message}")
+def print_done(message: str) -> None:
+    """Print a success message.
+
+    Args:
+        message (str):
+            Text to print.
+
+    """
+    print(f"OK: {message}")
 
 
-def print_warn(message: str, icon: str = "WARNING") -> None:
-    """Print a warning message to stderr."""
-    print(f"{icon}: {message}", file=sys.stderr)
+def print_warn(message: str) -> None:
+    """Print a warning message to stderr, unless warnings are hidden (the default).
+
+    Args:
+        message (str):
+            Text to print to stderr.
+
+    """
+    if warnings_shown():
+        print(f"WARNING: {message}", file=sys.stderr)
 
 
-def print_error(message: str, icon: str = "ERROR") -> None:
-    """Print an error message to stderr."""
-    print(f"{icon}: {message}", file=sys.stderr)
+def print_error(message: str) -> None:
+    """Print an error message to stderr.
+
+    Args:
+        message (str):
+            Text to print to stderr.
+
+    """
+    print(f"ERROR: {message}", file=sys.stderr)
 
 
-def print_info(message: str, icon: str = "INFO") -> None:
-    """Print an informational message."""
-    print(f"{icon}: {message}")
+def print_info(message: str) -> None:
+    """Print an informational message.
+
+    Args:
+        message (str):
+            Text to print.
+
+    """
+    print(f"INFO: {message}")
 
 
-def print_counts(ok: int, fail: int, label: str = "") -> None:
-    """Print successful and failed item counts."""
-    prefix = f"{label}: " if label else ""
-    print(f"{prefix}{ok} ok, {fail} failed")
+def print_counts(ok: int, fail: int, label: str) -> None:
+    """Print successful and failed item counts.
+
+    Args:
+        ok (int):
+            Number of items that succeeded.
+        fail (int):
+            Number of items that failed.
+        label (str):
+            Prefix such as the batch name.
+
+    """
+    print(f"{label}: {ok} ok, {fail} failed")
 
 
 def print_summary_table(
     rows: Sequence[tuple[str, Any]],
     title: str = "Summary",
-    key_header: str = "Field",
-    val_header: str = "Value",
-    float_fmt: str = ".4f",
 ) -> None:
-    """Print a two-column plain-text summary."""
+    """Print a two-column plain-text summary; floats show four decimals.
+
+    Args:
+        rows (Sequence[tuple[str, Any]]):
+            ``(key, value)`` pairs, one per printed row.
+        title (str):
+            Section heading printed above the table.
+
+    """
     rendered = [
-        (str(key), format(value, float_fmt) if isinstance(value, float) else str(value))
+        (str(key), f"{value:.4f}" if isinstance(value, float) else str(value))
         for key, value in rows
     ]
-    key_width = max([len(key_header), *(len(key) for key, _ in rendered)])
+    key_width = max([len("Field"), *(len(key) for key, _ in rendered)])
     print_section(title)
-    print(f"{key_header.ljust(key_width)}  {val_header}")
-    print(f"{'-' * key_width}  {'-' * len(val_header)}")
+    print(f"{'Field'.ljust(key_width)}  Value")
+    print(f"{'-' * key_width}  -----")
     for key, value in rendered:
         print(f"{key.ljust(key_width)}  {value}")
 
@@ -94,45 +151,23 @@ def print_summary_table(
 def track(
     iterable: Iterable,
     description: str = "Processing...",
-    total: Optional[int] = None,
 ) -> Iterable:
-    """Wrap an iterable in the project's existing tqdm progress bar."""
+    """Wrap an iterable in a tqdm progress bar.
+
+    Args:
+        iterable (Iterable):
+            Items to iterate over.
+        description (str):
+            Label shown on the progress bar.
+
+    Returns:
+        Iterable:
+            A tqdm progress bar over ``iterable``, or ``iterable`` itself when tqdm
+            is not installed.
+
+    """
     try:
         from tqdm.auto import tqdm
     except ImportError:
         return iterable
-    return tqdm(iterable, desc=description, total=total)
-
-
-@contextmanager
-def spinner(description: str = "Working...") -> Generator[None, None, None]:
-    """Print start and completion messages for an indeterminate operation."""
-    print_step("RUN", description)
-    try:
-        yield None
-    finally:
-        print_done(description)
-
-
-@contextmanager
-def status_context(message: str) -> Generator[None, None, None]:
-    """Print start, completion, and failure messages around an operation."""
-    print_step("RUN", message)
-    started = time.perf_counter()
-    try:
-        yield
-        print_done(f"{message}  ({time.perf_counter() - started:.2f} s)")
-    except Exception as exc:
-        print_error(f"{message} - {exc}")
-        raise
-
-
-def _human_size(size: int) -> str:
-    value = float(size)
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if value < 1024:
-            return f"{value:.1f} {unit}"
-        value /= 1024
-    return f"{value:.1f} PB"
-
-
+    return tqdm(iterable, desc=description)

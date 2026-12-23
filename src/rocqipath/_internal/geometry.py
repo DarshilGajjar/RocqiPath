@@ -1,23 +1,50 @@
-"""Stateless contour, resize, coordinate, annotation, and crop geometry."""
+"""Geometry helpers shared by registration, tissue detection and figures.
+
+Contour ordering, two-step resizing, reference-to-target coordinate mapping,
+the choice of a crop that shows tissue, and scale bars. Every function is
+stateless. Heavy imports happen inside the functions, so importing this module
+is cheap.
+
+"""
 
 from __future__ import annotations
 
 from typing import Any, Callable
 
 from rocqipath._internal.logging import logger
-from rocqipath.tissue.masks import pil_brightness_saturation_fraction
+from rocqipath.tools.tissue.masks import pil_brightness_saturation_fraction
 
+#: Gap between corner crops and the image edge, as a fraction of the image size.
 EDGE_MARGIN = 0.05
+#: Tissue fraction at which `region_bbox` accepts a crop without searching on.
 REGION_TISSUE_THRESHOLD = 0.50
+#: How far `region_bbox` searches from the anchor, as a fraction of the image size.
 REGION_SEARCH_RADIUS_FRAC = 0.25
+#: Spacing of the searched positions, as a fraction of the image size.
 REGION_SEARCH_STEP_FRAC = 0.02
+#: Side in pixels of the thumbnail on which tissue is measured.
 REGION_THUMB_SIZE = 64
+#: Pixels at least this bright (0 to 255) count as background.
 TISSUE_BRIGHTNESS_THRESHOLD = 220
+#: Pixels with less colour saturation (0 to 1) count as background.
 TISSUE_SATURATION_THRESHOLD = 0.05
 
 
 def resize_twostep(image: Any, out_size: int) -> Any:
-    """Downsample with BOX followed by LANCZOS to minimize aliasing."""
+    """Downsample with BOX followed by LANCZOS to minimize aliasing.
+
+    Args:
+        image (Any):
+            PIL image to resize.
+        out_size (int):
+            Side of the square output, in pixels. The aspect ratio is not kept.
+
+    Returns:
+        Any:
+            The resized image, or ``image`` itself when it is already ``out_size``
+            square.
+
+    """
     from PIL import Image
 
     if image.size == (out_size, out_size):
@@ -29,7 +56,18 @@ def resize_twostep(image: Any, out_size: int) -> Any:
 
 
 def sort_contours_spatially(contours: list[Any]) -> list[Any]:
-    """Sort OpenCV contours top-to-bottom and left-to-right within rows."""
+    """Sort OpenCV contours top-to-bottom and left-to-right within rows.
+
+    Args:
+        contours (list[Any]):
+            OpenCV contours. Centroids within half the mean box height of each other
+            count as one row.
+
+    Returns:
+        list[Any]:
+            The same contours in reading order; an empty list for no contours.
+
+    """
     import cv2
 
     if not contours:
@@ -57,7 +95,22 @@ def sort_contours_spatially(contours: list[Any]) -> list[Any]:
 
 
 def transform_coords(registrar: Any, x: int, y: int) -> tuple[int | None, int | None]:
-    """Map a base-level reference coordinate into the target slide."""
+    """Map a base-level reference coordinate into the target slide.
+
+    Args:
+        registrar (Any):
+            A registered ``WSIRegistrar`` (VALIS or TIAToolbox backend).
+        x (int):
+            Column in the reference slide, base-level pixels.
+        y (int):
+            Row in the reference slide, base-level pixels.
+
+    Returns:
+        tuple[int | None, int | None]:
+            ``(x, y)`` in the target slide, rounded to whole pixels, or ``(None, None)`` when the registrar
+            has no usable transform or the VALIS warp fails.
+
+    """
     import cv2
     import numpy as np
 
@@ -67,34 +120,48 @@ def transform_coords(registrar: Any, x: int, y: int) -> tuple[int | None, int | 
             warped = registrar._slide_ref_valis.warp_xy_from_to(
                 coordinates,
                 registrar._slide_tgt_valis,
+                non_rigid=getattr(registrar, "transforms", "all") == "all",
             )
-            return int(warped[0, 0]), int(warped[0, 1])
+            return round(float(warped[0, 0])), round(float(warped[0, 1]))
         except Exception as exc:
             logger.warning(f"[WARN] warp_xy_from_to failed at ({x},{y}): {exc}")
             return None, None
-    if registrar.method == "orb" and registrar.orb_matrix is not None:
+    if registrar.method == "tia" and registrar.thumb_matrix is not None:
         scales = (
-            registrar.orb_ref_scale_x,
-            registrar.orb_ref_scale_y,
-            registrar.orb_tgt_scale_x,
-            registrar.orb_tgt_scale_y,
+            registrar.ref_thumb_scale_x,
+            registrar.ref_thumb_scale_y,
+            registrar.tgt_thumb_scale_x,
+            registrar.tgt_thumb_scale_y,
         )
         if any(value is None or value <= 0 for value in scales):
             return None, None
         point = np.array(
-            [[[x / registrar.orb_ref_scale_x, y / registrar.orb_ref_scale_y]]],
+            [[[x / registrar.ref_thumb_scale_x, y / registrar.ref_thumb_scale_y]]],
             dtype=np.float32,
         )
-        transformed = cv2.perspectiveTransform(point, registrar.orb_matrix)
+        transformed = cv2.perspectiveTransform(point, registrar.thumb_matrix)
         return (
-            int(transformed[0, 0, 0] * registrar.orb_tgt_scale_x),
-            int(transformed[0, 0, 1] * registrar.orb_tgt_scale_y),
+            round(float(transformed[0, 0, 0] * registrar.tgt_thumb_scale_x)),
+            round(float(transformed[0, 0, 1] * registrar.tgt_thumb_scale_y)),
         )
     return None, None
 
 
 def region_tissue_fraction(image: Any, bbox: tuple[int, int, int, int]) -> float:
-    """Return the comparison workflow's brightness-and-saturation tissue fraction."""
+    """Return the comparison workflow's brightness-and-saturation tissue fraction.
+
+    Args:
+        image (Any):
+            PIL image to measure.
+        bbox (tuple[int, int, int, int]):
+            ``(left, top, right, bottom)`` crop box in image pixels.
+
+    Returns:
+        float:
+            Fraction of thumbnail pixels in ``bbox`` that pass the brightness and
+            saturation tissue thresholds.
+
+    """
     return pil_brightness_saturation_fraction(
         image,
         bbox,
@@ -117,9 +184,62 @@ def region_bbox(
     search_radius_fraction: float = REGION_SEARCH_RADIUS_FRAC,
     search_step_fraction: float = REGION_SEARCH_STEP_FRAC,
 ) -> tuple[int, int, int, int]:
-    """Return the first qualifying tissue crop near a named image anchor."""
+    """Return the first qualifying tissue crop near a named image anchor.
+
+    Args:
+        width (int):
+            Image width in pixels.
+        height (int):
+            Image height in pixels.
+        size (int):
+            Side of the square crop in pixels.
+        region (str):
+            Anchor: ``center``, ``top_left``, ``top_right``, ``bottom_left`` or
+            ``bottom_right``.
+        image (Any | None):
+            Image to search for tissue. ``None`` skips the search and returns the
+            crop at the anchor.
+        tissue_fraction_fn (Callable[[Any, tuple[int, int, int, int]], float]):
+            Function ``(image, bbox) -> fraction`` used to score each candidate
+            crop.
+        tissue_threshold (float):
+            First candidate (nearest the anchor) at or above this fraction is
+            accepted.
+        edge_margin (float):
+            Distance of the corner anchors from the image edges, as a fraction of
+            the image size.
+        search_radius_fraction (float):
+            How far from the anchor to search, as a fraction of the image size.
+        search_step_fraction (float):
+            Spacing of candidate positions, as a fraction of the image size.
+
+    Returns:
+        tuple[int, int, int, int]:
+            ``(left, top, right, bottom)`` of the first crop that reaches
+            ``tissue_threshold``, else the best-scoring crop (a warning is logged).
+            Smaller than ``size`` when the image is.
+
+    Raises:
+        ValueError:
+            Unknown ``region``.
+
+    """
 
     def clamp(left: int, top: int) -> tuple[int, int, int, int]:
+        """Shift a ``size`` square at ``(left, top)`` so it lies inside the image.
+
+        Args:
+            left (int):
+                Wanted left edge; may lie outside the image.
+            top (int):
+                Wanted top edge; may lie outside the image.
+
+        Returns:
+            tuple[int, int, int, int]:
+                ``(left, top, right, bottom)`` shifted (not resized) to lie inside the
+                image.
+
+        """
         right = min(width, left + size)
         bottom = min(height, top + size)
         left = max(0, right - size)
@@ -191,27 +311,63 @@ def region_bbox(
     logger.warning(
         f"[{region}] No crop reached {tissue_threshold:.0%} tissue "
         f"({len(candidates)} positions searched, best={best_fraction:.1%}). "
-        f"Using best available. Lower REGION_TISSUE_THRESHOLD or raise "
-        f"REGION_SEARCH_RADIUS_FRAC if this happens frequently."
+        f"Using the best one; it may be mostly background."
     )
     return best_bbox
 
 
 def add_scale_bar(
     image: Any,
-    microns: int,
+    microns: float,
     microns_per_pixel: float,
     location: str = "bottom_left",
     thickness: int | None = None,
 ) -> Any:
-    """Add the comparison workflow's calibrated scale bar to a PIL image."""
+    """Draw a labelled scale bar on a copy of a PIL image.
+
+    The bar's length always equals its label. When the requested length would be
+    shorter than 20 px or longer than 40 % of the image width, the nearest
+    round length (1, 2 or 5 times a power of ten) that fits is drawn and
+    labelled instead. The label is centered under the bar, or moved sideways
+    where it would leave the image.
+
+    Args:
+        image (Any):
+            PIL image to annotate; it is not modified.
+        microns (float):
+            Wanted bar length in micrometres.
+        microns_per_pixel (float):
+            Pixel size of ``image`` in micrometres.
+        location (str):
+            Corner: ``bottom_left``, ``bottom_right``, ``top_left`` or
+            ``top_right``. Unknown values fall back to ``bottom_left``.
+        thickness (int | None):
+            Line width in pixels; ``None`` uses 0.6% of the image width (at least
+            2).
+
+    Returns:
+        Any:
+            A new RGB image with the bar and its label on a dark box.
+
+    Examples:
+        >>> from PIL import Image
+        >>> crop = Image.new("RGB", (1000, 1000), (180, 90, 130))
+        >>> add_scale_bar(crop, 100, 0.5).size  # a 200 px bar labelled 100 um
+        (1000, 1000)
+
+    """
     from PIL import Image, ImageDraw, ImageFont
 
     if thickness is None:
         thickness = max(2, int(image.width * 0.006))
+    longest = image.width * 0.40
+    shortest = min(20, longest / 3)
+    if not shortest <= microns / microns_per_pixel <= longest:
+        # Steps of 1-2-5 are at most 2.5 apart, so at least one always fits.
+        lengths = [step * 10.0**power for power in range(-4, 7) for step in (1, 2, 5)]
+        fitting = [n for n in lengths if shortest <= n / microns_per_pixel <= longest]
+        microns = min(fitting, key=lambda length: abs(length - microns))
     bar_length_px = int(microns / microns_per_pixel)
-    bar_length_px = min(bar_length_px, int(image.width * 0.40))
-    bar_length_px = max(bar_length_px, 20)
     font_size = max(28, int(image.width * 0.055))
     margin = max(15, int(image.width * 0.03))
     tick_height = thickness * 3
@@ -256,20 +412,21 @@ def add_scale_bar(
         fill=(255, 255, 255, 255),
         width=thickness,
     )
-    label_text = f"{microns} µm"
+    label_text = f"{microns:.10g} µm"
     try:
         font = ImageFont.truetype(
             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
             font_size,
         )
     except (OSError, IOError):
-        font = ImageFont.load_default()
+        font = ImageFont.load_default(font_size)
     text_bbox = draw.textbbox((0, 0), label_text, font=font)
     text_width = text_bbox[2] - text_bbox[0]
     text_height = text_bbox[3] - text_bbox[1]
-    text_x = x + (bar_length_px - text_width) // 2
-    text_y = y + tick_height + 8
     padding_x = max(6, font_size // 5)
+    text_x = x + (bar_length_px - text_width) // 2
+    text_x = max(padding_x, min(text_x, image.width - text_width - padding_x))
+    text_y = y + tick_height + 8
     padding_y = max(4, font_size // 8)
     background = Image.new("RGBA", annotated.size, (0, 0, 0, 0))
     background_draw = ImageDraw.Draw(background)

@@ -11,6 +11,9 @@ dist/
 .cache/
 venv/
 
+# Agent working files
+.superpowers/
+
 # Tool caches
 .pytest_cache/
 .ruff_cache/
@@ -42,14 +45,16 @@ cell_count_output/
 wsi_output/
 logs/
 *.log
-*.svs
-*.ndpi
-*.scn
-*.mrxs
-*.vms
-*.vmu
-*.tif
-*.tiff
+# Slides, in any letter case (.dat holds the images of .mrxs slides)
+*.[sS][vV][sS]
+*.[nN][dD][pP][iI]
+*.[sS][cC][nN]
+*.[mM][rR][xX][sS]
+*.[vV][mM][sS]
+*.[vV][mM][uU]
+*.[tT][iI][fF]
+*.[tT][iI][fF][fF]
+*.[dD][aA][tT]
 !tests/**/*.tif
 !tests/**/*.tiff
 *.npz

@@ -5,12 +5,13 @@ Every workflow receives its inputs as `rocqipath.Item` objects:
 * a file or folder path becomes one item with role ``"input"``;
 * a `rocqipath.Result` contributes its items;
 * a folder holding a ``rocqipath.json`` run manifest contributes the items
-  recorded there.
+  recorded there, when the workflow accepts items from earlier runs.
 
 When a workflow declares the roles it accepts (``InputSpec.roles``), items
 from results and manifests are filtered to those roles, so passing the
-output of ``rp.align`` to ``rp.count_cells`` counts the aligned slides and
+output of ``rp.align`` to ``rp.quantify_ihc`` counts the aligned slides and
 ignores the QC figures. This is what lets workflows chain.
+
 """
 
 from __future__ import annotations
@@ -24,8 +25,22 @@ from rocqipath.io.manifest import RUN_MANIFEST, read_run_manifest
 INPUT_ROLE = "input"
 
 
-def _items_from(value: Any) -> tuple[List[Any], str | None]:
-    """Items for one input element, and a description when they come from a run."""
+def _items_from(value: Any, roles: Sequence[str]) -> tuple[List[Any], str | None]:
+    """Turn one input element into items.
+
+    Args:
+        value (Any):
+            Path, `rocqipath.Result` or `rocqipath.Item`.
+        roles (Sequence[str]):
+            Roles the workflow accepts. When empty the workflow works on
+            folders, so a folder is passed on even if it holds a run manifest.
+
+    Returns:
+        tuple:
+            ``(items, description)``. The description names the earlier run the
+            items come from, and is ``None`` for plain paths.
+
+    """
     from rocqipath.registry import Item, Result
 
     if isinstance(value, Result):
@@ -33,7 +48,7 @@ def _items_from(value: Any) -> tuple[List[Any], str | None]:
     if isinstance(value, Item):
         return [value], f"the {value.role} item"
     path = Path(value).expanduser()
-    if path.is_dir() and (path / RUN_MANIFEST).is_file():
+    if roles and path.is_dir() and (path / RUN_MANIFEST).is_file():
         results = read_run_manifest(path)
         names = " and ".join(result.workflow for result in results) or "an empty"
         return [item for result in results for item in result.items], f"the {names} output"
@@ -43,24 +58,26 @@ def _items_from(value: Any) -> tuple[List[Any], str | None]:
 def resolve_inputs(inputs: Any, roles: Sequence[str] = ()) -> List[Any]:
     """Resolve a workflow's ``inputs`` argument into items.
 
-    Parameters
-    ----------
-    inputs : path, Result, Item, or a list of them
-        What the user passed.
-    roles : sequence of str
-        Roles the workflow accepts from recorded runs. Empty accepts all.
+    Paths are checked here, before any work starts, so a typing mistake stops
+    the run at once.
 
-    Returns
-    -------
-    list of Item
-        Items in the order given. Plain paths keep role ``"input"``.
+    Args:
+        inputs (path, Result, Item, or a list of them):
+            What the user passed.
+        roles (sequence of str):
+            Roles the workflow accepts from recorded runs. When empty, all
+            items of a `Result` are accepted and folders are used as they are.
 
-    Raises
-    ------
-    FileNotFoundError
-        If a path does not exist.
-    ValueError
-        If a recorded run holds none of the accepted roles.
+    Returns:
+        list of Item:
+            Items in the order given. Plain paths keep role ``"input"``.
+
+    Raises:
+        FileNotFoundError:
+            If a path does not exist.
+        ValueError:
+            If a recorded run holds none of the accepted roles.
+
     """
     from rocqipath.registry import Item, Result
 
@@ -69,7 +86,7 @@ def resolve_inputs(inputs: Any, roles: Sequence[str] = ()) -> List[Any]:
     )
     resolved: List[Any] = []
     for element in elements:
-        items, recorded = _items_from(element)
+        items, recorded = _items_from(element, roles)
         if recorded and roles:
             accepted = [item for item in items if item.role in roles]
             if not accepted:

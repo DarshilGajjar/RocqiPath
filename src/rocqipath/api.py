@@ -12,25 +12,24 @@ either as keywords or as a complete ``config=`` object. The return value is a
 Heavy dependencies (OpenCV, libvips, OpenSlide, TIAToolbox, VALIS) are
 imported inside the functions, so importing this module is cheap and
 `rocqipath.list_workflows` works without any extras installed.
+
 """
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
-from rocqipath.alignment.config import AlignConfig
-from rocqipath.counting.config import CountCellsConfig
-from rocqipath.extraction.config import ExtractPatchesConfig, ExtractTissueConfig, ExtractTMAConfig
+from rocqipath.tools.registration.config import AlignConfig
+from rocqipath.analysis.ihc.config import QuantifyIHCConfig
+from rocqipath.tools.extraction.config import ExtractPatchesConfig, ExtractTissueConfig, ExtractTMAConfig
 from rocqipath.registry import InputSpec, Item, Result, workflow
-from rocqipath.stain.config import StainConfig
-from rocqipath.viz.config import CompareConfig, OverlayConfig
+from rocqipath.tools.stain.config import StainConfig
+from rocqipath.visualization.config import CompareConfig, OverlayConfig
 
 PathLike = Union[str, Path]
 Outputs = Tuple[List[Item], Dict[str, Any]]
-
-_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".tif", ".tiff"}
 
 
 def _paths(inputs: Sequence[Item]) -> List[Path]:
@@ -39,7 +38,23 @@ def _paths(inputs: Sequence[Item]) -> List[Path]:
 
 
 def _one_folder(inputs: Sequence[Item], workflow_name: str) -> Path:
-    """Return the single input folder a folder-based workflow expects."""
+    """Return the single input folder a folder-based workflow expects.
+
+    Args:
+        inputs (Sequence[Item]):
+            Resolved inputs.
+        workflow_name (str):
+            Name shown in the error.
+
+    Returns:
+        Path:
+            The folder.
+
+    Raises:
+        ValueError:
+            If there is not exactly one input, or it is not a folder.
+
+    """
     paths = _paths(inputs)
     if len(paths) != 1 or not paths[0].is_dir():
         raise ValueError(f"{workflow_name} expects one input folder; got {[str(p) for p in paths]}")
@@ -47,22 +62,23 @@ def _one_folder(inputs: Sequence[Item], workflow_name: str) -> Path:
 
 
 def _matching_stains(inputs: Sequence[Item], stains: Sequence[str]) -> List[Item]:
-    """Keep patch items whose recorded stain is requested (all when ``"all"``)."""
+    """Keep the items of the requested stains.
+
+    Args:
+        inputs (Sequence[Item]):
+            Resolved inputs.
+        stains (Sequence[str]):
+            Stain names in any letter case; ``"all"`` keeps everything.
+
+    Returns:
+        List[Item]:
+            Items with a requested stain, and items without a recorded stain.
+
+    """
     wanted = {stain.lower() for stain in stains}
     if "all" in wanted:
         return list(inputs)
     return [item for item in inputs if "stain" not in item.meta or str(item.meta["stain"]).lower() in wanted]
-
-
-def _files(folder: Path, suffixes: Optional[Iterable[str]] = _IMAGE_SUFFIXES) -> List[Path]:
-    """Every file under ``folder`` with one of ``suffixes`` (any when ``None``), sorted."""
-    if not folder.is_dir():
-        return []
-    wanted = None if suffixes is None else {suffix.lower() for suffix in suffixes}
-    return sorted(
-        p for p in folder.rglob("*")
-        if p.is_file() and (wanted is None or p.suffix.lower() in wanted)
-    )
 
 
 # ── Extraction ──────────────────────────────────────────────────────────────
@@ -79,41 +95,56 @@ def extract_tissue(inputs: List[Item], output_dir: Path, *, config: ExtractTissu
 
     Tissue is detected on a low-magnification thumbnail (Otsu thresholding
     by default, or a TIAToolbox model with ``detector="semantic"``). Each
-    region is saved at ``target_magnification`` as a pyramidal TIFF with a
-    JPEG preview and a JSON manifest recording its position on the slide.
+    region is saved at ``target_magnification`` as a pyramidal TIFF with its
+    true pixel size, a JPEG preview and a JSON manifest recording its position
+    on the slide. Areas the scanner skipped are white.
 
-    Parameters
-    ----------
-    inputs : path, list of paths, or Result
-        Slide files and/or folders of slides (``.svs``, ``.ndpi``,
-        ``.tif``, ...), or an earlier result (e.g. from `align`)
-        whose ``"aligned"`` slides are used. Folders are not searched
-        recursively.
-    output_dir : path
-        Results go to ``<output_dir>/tissue_extraction/<slide>/``.
-    config : ExtractTissueConfig, optional
-        Complete settings. Individual fields may instead be given as
-        keywords, e.g. ``target_magnification=10``.
+    The magnification of a slide is taken from ``source_magnification`` when
+    set, then the slide metadata, then the manifest beside a slide made by
+    RocqiPath, then the input item.
 
-    Returns
-    -------
-    Result
-        One ``"region"`` item per saved or already-existing region, with its
-        box in ``meta``. ``summary["regions"]`` maps each slide name to its
-        region records.
+    Args:
+        inputs (path, list of paths, or Result):
+            Slide files and/or folders of slides (any extension in
+            `rocqipath.io.discovery.WSI_EXTENSIONS`), or an earlier result
+            (e.g. from `align`) whose ``"aligned"`` slides are used. Folders
+            are not searched recursively. Slides need different names.
+        output_dir (path):
+            Results go to ``<output_dir>/tissue_extraction/<slide>/``.
+        config (ExtractTissueConfig, optional):
+            Complete settings. Individual fields may instead be given as
+            keywords, e.g. ``target_magnification=10``.
 
-    Examples
-    --------
-    >>> import rocqipath as rp
-    >>> result = rp.extract_tissue("slides/", "results/", target_magnification=10)  # doctest: +SKIP
-    >>> [item.path.name for item in result.by_role("region")]  # doctest: +SKIP
-    ['region_001.tif', 'region_002.tif']
+    Returns:
+        Result:
+            One ``"region"`` item per saved or already-existing region, with its
+            box in ``meta``. ``summary["regions"]`` maps each slide name to its
+            region records, and ``summary["failed"]`` lists the files that gave
+            no result.
+
+    Raises:
+        ExtractionError:
+            If there are no slides, or every slide failed.
+
+    Examples:
+        >>> import rocqipath as rp
+        >>> result = rp.extract_tissue("slides/", "results/", target_magnification=10)  # doctest: +SKIP
+        >>> [item.path.name for item in result.by_role("region")]  # doctest: +SKIP
+        ['region_001.tif', 'region_002.tif']
+
     """
-    from rocqipath.extraction.regions import run_tissue_pipeline
+    from rocqipath.io.discovery import list_slides
+    from rocqipath.io.output import safe_name
+    from rocqipath.tools.extraction.regions import run_tissue_pipeline
 
     paths = _paths(inputs)
-    regions = run_tissue_pipeline([str(p) for p in paths], str(output_dir), config)
-    sources = {p.stem: p for p in _expand_slides(paths)}
+    regions, failed = run_tissue_pipeline(
+        paths,
+        str(output_dir),
+        config,
+        item_magnifications={Path(item.path): item.magnification for item in inputs},
+    )
+    sources = {p.stem: p for p in list_slides(paths) if p not in failed}
     items = []
     for slide, records in regions.items():
         for record in records:
@@ -121,26 +152,13 @@ def extract_tissue(inputs: List[Item], output_dir: Path, *, config: ExtractTissu
                 Item(
                     sample_id=slide,
                     role="region",
-                    path=output_dir / "tissue_extraction" / slide / f"{record['region_tag']}.tif",
+                    path=output_dir / "tissue_extraction" / safe_name(slide) / f"{record['region_tag']}.tif",
                     magnification=config.target_magnification,
-                    source=sources.get(slide),
+                    source=sources[slide],
                     meta={k: v for k, v in record.items() if k != "region_tag"},
                 )
             )
-    return items, {"regions": regions}
-
-
-def _expand_slides(inputs: Sequence[Path]) -> List[Path]:
-    """Slide files named directly or found directly inside folders."""
-    from rocqipath.io.discovery import is_wsi_file
-
-    slides: List[Path] = []
-    for path in inputs:
-        if path.is_dir():
-            slides.extend(sorted(p for p in path.iterdir() if p.is_file() and is_wsi_file(p.name)))
-        else:
-            slides.append(path)
-    return slides
+    return items, {"regions": regions, "failed": [path.name for path in failed]}
 
 
 @workflow(
@@ -154,60 +172,66 @@ def extract_tma(inputs: List[Item], output_dir: Path, *, config: ExtractTMAConfi
 
     Slides are grouped into blocks by the sample ID in their filenames and
     classified as H&E or a marker by keyword (``HE``, ``CD8``, ...). Cores
-    are detected on the H&E slide and the same boxes are cut from each IHC
-    slide of the block (or detected per stain with
-    ``per_stain_detection=True``).
+    are detected on the H&E slide and on each IHC slide of the block. Where
+    both agree, core *n* of every stain is the same core; where they do not,
+    the H&E boxes are cut from the IHC slide (see ``fallback_to_he``).
 
-    Parameters
-    ----------
-    inputs : path
-        Folder searched recursively for TMA slides.
-    output_dir : path
-        Cores go to ``<output_dir>/tissue_extraction/<slide>/core_NNN.tif``.
-    config : ExtractTMAConfig, optional
-        Complete settings, or give fields as keywords (``stains=["HE", "CD8"]``).
+    Args:
+        inputs (path or list of paths):
+            Folders searched recursively for TMA slides (any extension in
+            `rocqipath.io.discovery.WSI_EXTENSIONS`).
+        output_dir (path):
+            Cores go to ``<output_dir>/tissue_extraction/<slide>/core_NNN.tif``.
+        config (ExtractTMAConfig, optional):
+            Complete settings, or give fields as keywords (``stains=["HE", "CD8"]``).
 
-    Returns
-    -------
-    Result
-        One ``"core"`` item per saved core. ``summary["slides"]`` maps each
-        slide folder to its number of cores.
+    Returns:
+        Result:
+            One ``"core"`` item per saved core. ``summary["slides"]`` maps each
+            slide folder to its number of cores. ``summary["failed"]`` lists
+            every block or slide without cores as ``{"case_id", "reason"}``:
+            no H&E slide, no cores found, unknown stain, unreadable file.
 
-    Examples
-    --------
-    >>> import rocqipath as rp
-    >>> rp.extract_tma("tma_slides/", "results/", source_magnification=40)  # doctest: +SKIP
+    Raises:
+        ValueError:
+            If an input is not a folder.
+        ExtractionError:
+            If a folder holds no usable slides, or none of its blocks gave
+            cores.
+
+    Examples:
+        >>> import rocqipath as rp
+        >>> rp.extract_tma("tma_slides/", "results/", source_magnification=40)  # doctest: +SKIP
+
     """
-    from rocqipath.extraction.tma import run_tma_extraction_pipeline
+    from rocqipath.tools.extraction.tma import run_tma_extraction_pipeline
 
-    for folder in _paths(inputs):
-        run_tma_extraction_pipeline(str(folder), str(output_dir), config)
+    manifests: List[Path] = []
+    failed: List[Dict[str, str]] = []
+    for item in inputs:
+        written, problems = run_tma_extraction_pipeline(
+            str(_one_folder([item], "extract_tma")), str(output_dir), config
+        )
+        manifests += written
+        failed += problems
     items: List[Item] = []
     slides: Dict[str, int] = {}
-    root = output_dir / "tissue_extraction"
-    for manifest_path in sorted(root.glob("*/*_manifest.json")):
-        if manifest_path.name.startswith("core_"):
-            continue
+    for manifest_path in sorted(manifests):
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        folder = manifest_path.parent
-        count = 0
-        for region in manifest.get("regions", []):
-            tag = region.get("core_tag") or f"core_{int(region.get('core_number', 0)):03d}"
-            core = folder / f"{tag}.tif"
-            if not core.exists():
-                continue
-            count += 1
+        slide = manifest_path.parent.name
+        slides[slide] = len(manifest["regions"])
+        for region in manifest["regions"]:
             items.append(
                 Item(
-                    sample_id=manifest.get("sample_id", folder.name),
+                    sample_id=manifest["sample_id"],
                     role="core",
-                    path=core,
+                    path=manifest_path.with_name(f"{region['core_tag']}.tif"),
                     magnification=config.target_magnification,
-                    meta={"slide": folder.name, "source_file": manifest.get("source_file"), **region},
+                    source=Path(manifest["source_path"]),
+                    meta={"slide": slide, "source_file": manifest["source_file"], **region},
                 )
             )
-        slides[folder.name] = count
-    return items, {"slides": slides}
+    return items, {"slides": slides, "failed": failed}
 
 
 @workflow(
@@ -234,53 +258,71 @@ def extract_patches(
     pixel-matched training or analysis pairs. A metadata JSON per case
     records every patch position so slides can be rebuilt later.
 
-    Parameters
-    ----------
-    inputs : Result, output folder, or path
-        The result (or output folder) of `align`: each aligned slide
-        is paired with the reference slide it was aligned to. Alternatively
-        a folder of aligned slides laid out as
-        ``<biomarker>/<sample>_<reference_name>/*.ome.tiff``, together
-        with ``reference=``.
-    output_dir : path
-        Pairs go to ``<output_dir>/patch_extraction/<sample>_<biomarker>/``.
-    reference : path, optional
-        Only for a plain aligned folder: folder searched recursively for
-        reference slides whose names match ``reference_pattern``.
-    config : ExtractPatchesConfig, optional
-        Complete settings, or give fields as keywords (``patch_size=256``).
+    Args:
+        inputs (Result, output folder, or path):
+            The result (or output folder) of `align`: each aligned slide
+            is paired with the reference slide it was aligned to. Alternatively
+            a folder of aligned slides laid out as
+            ``<biomarker>/<sample>_<reference_name>/*.ome.tiff``, together
+            with ``reference=``.
+        output_dir (path):
+            Pairs go to ``<output_dir>/patch_extraction/<sample>_<biomarker>/``.
+        reference (path, optional):
+            Only for a plain aligned folder: folder searched recursively for
+            reference slides whose names match ``reference_pattern``.
+        config (ExtractPatchesConfig, optional):
+            Complete settings, or give fields as keywords (``patch_size=256``).
 
-    Returns
-    -------
-    Result
-        One ``"patch"`` item per saved patch image; ``meta`` holds its
-        ``stain``, ``patch_id``, ``case_id`` and ``coordinates``.
-        ``summary`` has ``processed``, ``skipped`` and per-case ``cases``.
+    Returns:
+        Result:
+            One ``"patch"`` item per saved patch image; ``meta`` holds its
+            ``stain``, ``patch_id``, ``case_id`` and ``coordinates``.
+            ``summary`` has ``processed``, ``skipped`` and ``failed`` counts and
+            per-case ``cases``.
 
-    Examples
-    --------
-    >>> import rocqipath as rp
-    >>> aligned = rp.align("pairs/", "results/")  # doctest: +SKIP
-    >>> pairs = rp.extract_patches(aligned, "results/", patch_size=512)  # doctest: +SKIP
+    Raises:
+        TypeError:
+            If a plain folder is given without ``reference``.
+        ExtractionError:
+            If no pair of slides was extracted.
+
+    Examples:
+        >>> import rocqipath as rp
+        >>> aligned = rp.align("pairs/", "results/")  # doctest: +SKIP
+        >>> pairs = rp.extract_patches(aligned, "results/", patch_size=512)  # doctest: +SKIP
+
     """
-    from rocqipath.extraction.patches import extract_case_patches, run_patch_extraction
+    from rocqipath.io.output import safe_name
+    from rocqipath.tools.extraction.patches import extract_case_patches, run_patch_extraction
 
-    references = {item.meta.get("case_id"): item for item in inputs if item.role == "reference"}
+    references: dict = {}
+    for item in inputs:
+        if item.role == "reference":
+            references.setdefault(item.meta.get("case_id"), item)
     aligned_items = [item for item in inputs if item.role == "aligned"]
     if aligned_items:
         wanted = {name.lower() for name in config.biomarker_folders}
-        cases = [
-            (
-                f"{item.sample_id}_{item.meta.get('pair', 'aligned')}",
-                str(references[item.meta.get("case_id")].path),
-                str(item.path),
-                item.meta.get("pair", "aligned"),
-            )
-            for item in aligned_items
-            if item.meta.get("case_id") in references
-            and (not wanted or str(item.meta.get("pair", "")).lower() in wanted)
-        ]
-        summary = extract_case_patches(cases, str(output_dir), config)
+        cases, left_out, used = [], [], {}
+        for item in aligned_items:
+            pair = str(item.meta.get("pair", "aligned"))
+            if wanted and pair.lower() not in wanted:
+                continue
+            case_id = f"{item.sample_id}_{pair}"
+            reference_item = references.get(item.meta.get("case_id"))
+            if reference_item is None:
+                left_out.append(
+                    {"case_id": case_id, "status": "skipped", "reason": "no reference slide recorded"}
+                )
+            elif safe_name(case_id) in used:
+                reason = (
+                    f"{item.path} has the same case ID as {used[safe_name(case_id)]}, which was used; "
+                    "extract it into another output folder"
+                )
+                left_out.append({"case_id": case_id, "status": "failed", "reason": reason})
+            else:
+                used[safe_name(case_id)] = item.path
+                cases.append((case_id, str(reference_item.path), str(item.path)))
+        summary = extract_case_patches(cases, str(output_dir), config, left_out)
     else:
         if reference is None:
             raise TypeError(
@@ -293,7 +335,7 @@ def extract_patches(
     for case in summary["cases"]:
         if case.get("status") != "processed":
             continue
-        case_dir = output_dir / "patch_extraction" / case["case_id"]
+        case_dir = output_dir / "patch_extraction" / safe_name(case["case_id"])
         metadata = json.loads(
             (case_dir / f"{case['case_id']}_metadata.json").read_text(encoding="utf-8")
         )
@@ -324,7 +366,7 @@ def extract_patches(
 @workflow(
     "align",
     config=AlignConfig,
-    extra="orb",
+    extra="valis",
     inputs=InputSpec(kind="a folder of pair folders, or two slides: reference then moving"),
 )
 def align(inputs: List[Item], output_dir: Path, *, config: AlignConfig) -> Outputs:
@@ -332,87 +374,113 @@ def align(inputs: List[Item], output_dir: Path, *, config: AlignConfig) -> Outpu
 
     Pairs are discovered in pair folders such as ``cd8/he/`` and ``cd8/cd8/``
     and matched by the sample ID in their filenames. Each moving slide is
-    registered with VALIS (rigid plus non-rigid, the default) or the
-    lightweight ORB backend (``backend="orb"``) and exported as a pyramidal
-    OME-TIFF in the reference slide's coordinates, with a manifest recording
-    its magnification. Optional QC figures show the aligned centers.
+    registered with VALIS (rigid plus non-rigid, the default), or
+    TIAToolbox (``backend="tia"``), optionally rigid only (``transforms="rigid"``), and
+    exported as a pyramidal OME-TIFF on the reference slide's pixel grid,
+    with a manifest recording its magnification, pixel size and registration
+    quality. Optional QC figures show the aligned centers.
 
-    Parameters
-    ----------
-    inputs : path or [reference, moving]
-        Folder containing the pair folders, or two slide files to align
-        directly (reference first).
-    output_dir : path
-        Aligned slides go to ``<output_dir>/alignment/<sample>_<moving>/``.
-    config : AlignConfig, optional
-        Complete settings, or give fields as keywords. Backend settings
-        are nested: ``valis__max_acceptable_error_um=100`` or
-        ``orb__ransac_threshold=10``.
+    A badly aligned slide is still exported so it can be inspected. Look at
+    ``summary["low_quality"]`` before using the results: it names the pairs
+    whose score missed the threshold. Pairs with ``quality_ok`` ``None`` were
+    not judged, which is normal for VALIS unless
+    ``valis__max_acceptable_error_um`` is set.
 
-    Returns
-    -------
-    Result
-        For every registered pair, an ``"aligned"`` item (the exported
-        slide) and a ``"reference"`` item (the untouched reference slide it
-        matches), plus ``"figure"`` items for QC images.
-        ``summary["cases"]`` lists each pair.
+    Args:
+        inputs (path or [reference, moving]):
+            Folder containing the pair folders, or two slide files to align
+            directly (reference first).
+        output_dir (path):
+            Aligned slides go to ``<output_dir>/alignment/<sample>_<moving>/``.
+        config (AlignConfig, optional):
+            Complete settings, or give fields as keywords. Backend settings
+            are nested: ``valis__max_acceptable_error_um=100``,
+            ``tia__device="cpu"``.
 
-    Examples
-    --------
-    >>> import rocqipath as rp
-    >>> result = rp.align("pairs/", "results/", backend="orb", reference_name="he", moving_name="cd8")  # doctest: +SKIP
-    >>> result.by_role("aligned")[0].path.name  # doctest: +SKIP
-    'case01_cd8_aligned_moving.ome.tiff'
+    Returns:
+        Result:
+            For every registered pair, an ``"aligned"`` item (the exported
+            slide) and a ``"reference"`` item (the untouched reference slide it
+            matches), plus ``"figure"`` items for QC images.
+            ``summary["cases"]`` lists each pair with its paths. Its entries
+            and the aligned item's ``meta`` hold ``quality_score``,
+            ``quality_metric`` (``"ncc"``, higher is better, or
+            ``"error_um"``, lower is better), ``quality_threshold`` and
+            ``quality_ok``. ``summary["low_quality"]`` lists the case IDs with
+            ``quality_ok`` ``False``, and ``summary["failed"]`` the pairs that
+            produced no slide, with the reason.
+
+    Raises:
+        ExtractionError:
+            If every pair of a folder failed.
+        ImportError:
+            If the chosen backend is not installed (two-slide input).
+        RuntimeError:
+            If the two given slides cannot be registered, or their VALIS error
+            exceeds ``valis__max_acceptable_error_um``.
+
+    Examples:
+        >>> import rocqipath as rp
+        >>> result = rp.align("pairs/", "results/", reference_name="he", moving_name="cd8")  # doctest: +SKIP
+        >>> result.by_role("aligned")[0].path.name  # doctest: +SKIP
+        'case01_cd8_aligned_moving.ome.tiff'
+
     """
-    from rocqipath.alignment.pipeline import align_pair, run_alignment
+    from rocqipath._internal.console import print_banner
+    from rocqipath.tools.registration.pipeline import AlignmentProcessor, align_pair
 
     paths = _paths(inputs)
+    failed: List[Dict[str, str]] = []
     if len(paths) == 2 and all(path.is_file() for path in paths):
         results = [align_pair(paths[0], paths[1], output_dir, config)]
     else:
-        results = run_alignment(str(_one_folder(inputs, "align")), str(output_dir), config)
+        print_banner()
+        processor = AlignmentProcessor(str(_one_folder(inputs, "align")), str(output_dir), config)
+        results = processor.run()
+        failed = processor.failed
     items: List[Item] = []
     cases = []
-    try:
-        for aligned in results:
-            case = aligned.case
-            if not aligned.aligned_moving_path:
-                continue
-            common = {"pair": case.pair_name, "case_id": case.case_id}
-            items.append(
-                Item(
-                    sample_id=case.sample_id,
-                    role="reference",
-                    path=Path(case.reference_file),
-                    meta=common,
-                )
+    for aligned in results:
+        case = aligned.case
+        if not aligned.aligned_moving_path:
+            continue
+        common = {"pair": case.pair_name, "case_id": case.case_id}
+        items.append(
+            Item(
+                sample_id=case.sample_id,
+                role="reference",
+                path=Path(case.reference_file),
+                meta=common,
             )
-            items.append(
-                Item(
-                    sample_id=case.sample_id,
-                    role="aligned",
-                    path=Path(aligned.aligned_moving_path),
-                    magnification=config.target_magnification,
-                    source=Path(case.moving_file),
-                    meta={**common, "valid_grids": list(aligned.valid_grids)},
-                )
+        )
+        aligned_path = Path(aligned.aligned_moving_path)
+        items.append(
+            Item(
+                sample_id=case.sample_id,
+                role="aligned",
+                path=aligned_path,
+                magnification=aligned.magnification,
+                source=Path(case.moving_file),
+                meta={**common, "valid_grids": list(aligned.valid_grids), **aligned.quality},
             )
-            case_dir = Path(aligned.aligned_moving_path).parent
-            for figure in sorted(case_dir.glob("*.png")):
-                items.append(Item(sample_id=case.sample_id, role="figure", path=figure, meta=common))
-            cases.append(
-                {
-                    **common,
-                    "sample_id": case.sample_id,
-                    "aligned": str(aligned.aligned_moving_path),
-                    "reference": str(case.reference_file),
-                }
-            )
-    finally:
-        for aligned in results:
-            if aligned.registrar is not None:
-                aligned.registrar.close()
-    return items, {"cases": cases}
+        )
+        # Only this run's pictures: the folder may hold others from an earlier backend.
+        figures = list(aligned_path.parent.glob(f"{config.backend}_registration_*.png"))
+        if aligned.qc_path:
+            figures.append(Path(aligned.qc_path))
+        for figure in sorted(figures):
+            items.append(Item(sample_id=case.sample_id, role="figure", path=figure, meta=common))
+        cases.append(
+            {
+                **common,
+                "sample_id": case.sample_id,
+                "aligned": str(aligned_path),
+                "reference": str(case.reference_file),
+                **aligned.quality,
+            }
+        )
+    low_quality = [case["case_id"] for case in cases if case["quality_ok"] is False]
+    return items, {"cases": cases, "low_quality": low_quality, "failed": failed}
 
 
 # ── Stain normalization ─────────────────────────────────────────────────────
@@ -427,35 +495,42 @@ def align(inputs: List[Item], output_dir: Path, *, config: AlignConfig) -> Outpu
 def train_stain_normalizer(inputs: List[Item], output_dir: Path, *, config: StainConfig) -> Outputs:
     """Fit a stain normalizer to reference patches and save its weights.
 
-    Patches under the input folder whose path contains one of ``stains``
-    and that hold enough tissue are sampled; Reinhard fits color
-    statistics incrementally, while Macenko and Vahadane fit stain vectors
-    on a mosaic of up to ``max_train_patches`` patches.
+    Reference patches should show the color that all other patches are to
+    get. Only patches with at least ``fit_min_tissue`` tissue are used:
+    Reinhard takes its color statistics from all of them, Macenko and Vahadane
+    fit the stain vectors on a random sample (fixed seed) of up to
+    ``max_train_patches``.
 
-    Parameters
-    ----------
-    inputs : path, list of paths, or Result
-        Reference image patches, folders searched recursively for them, or
-        an earlier result whose patches (of the requested ``stains``) are
-        used.
-    output_dir : path
-        Weights go to ``<output_dir>/stain_normalization/<method>_weights.npz``.
-    config : StainConfig, optional
-        Complete settings, or give fields as keywords (``method="reinhard"``).
+    Args:
+        inputs (path, list of paths, or Result):
+            Reference image patches, folders searched recursively for images
+            below a subfolder named in ``stains``, or an earlier result whose
+            patches of those stains are used.
+        output_dir (path):
+            Weights go to ``<output_dir>/stain_normalization/<method>_weights.npz``
+            and replace earlier weights of that method.
+        config (StainConfig, optional):
+            Complete settings, or give fields as keywords (``method="reinhard"``).
 
-    Returns
-    -------
-    Result
-        One ``"weights"`` item. Pass the result as ``normalizer=`` to
-        `normalize_stain`.
+    Returns:
+        Result:
+            One ``"weights"`` item. Pass the result as ``normalizer=`` to
+            `normalize_stain`. ``summary`` has ``weights`` (the file) and
+            ``method``.
 
-    Examples
-    --------
-    >>> import rocqipath as rp
-    >>> weights = rp.train_stain_normalizer("reference_patches/", "results/", method="macenko")  # doctest: +SKIP
-    >>> rp.normalize_stain("patches/", "results/", normalizer=weights)  # doctest: +SKIP
+    Raises:
+        ExtractionError:
+            If no image is found, or none holds enough tissue.
+        DependencyError:
+            If TIAToolbox is not installed.
+
+    Examples:
+        >>> import rocqipath as rp
+        >>> weights = rp.train_stain_normalizer("reference_patches/", "results/", method="macenko")  # doctest: +SKIP
+        >>> rp.normalize_stain("patches/", "results/", normalizer=weights)  # doctest: +SKIP
+
     """
-    from rocqipath.stain.batch import run_stain_normalization_train
+    from rocqipath.tools.stain.batch import run_stain_normalization_train
 
     images = _paths(_matching_stains(inputs, config.stains))
     weights = Path(run_stain_normalization_train(images, str(output_dir), config))
@@ -478,36 +553,58 @@ def normalize_stain(
 ) -> Outputs:
     """Recolor image patches so their stain matches a trained normalizer.
 
-    Parameters
-    ----------
-    inputs : path, list of paths, or Result
-        Images to normalize, folders searched recursively for images whose
-        path contains one of ``stains``, or an earlier result whose patches
-        of those stains are used.
-    output_dir : path
-        Normalized images go to ``<output_dir>/stain_normalization/<name>/``,
-        where ``<name>`` joins the patch's relative path with ``__``.
-    normalizer : path or Result
-        Saved weights (``.npz``) or the result of
-        `train_stain_normalizer`. The method is taken from the
-        training result, or from a ``<method>_weights.npz`` filename, and
-        otherwise from ``method``.
-    config : StainConfig, optional
-        Complete settings, or give fields as keywords (``resume=True``).
+    Images keep their pixel size and file format. An image that cannot be read
+    or in which less than 10% is visibly stained (glass, very pale tissue) is
+    reported, counted in ``summary["failed"]`` and not written. Its output from
+    an earlier run, if any, stays on disk but is not in the result; use a new
+    ``output_dir`` to be sure. With ``resume=True`` an
+    existing output is kept only if it was made from the same source file with
+    the same weights.
 
-    Returns
-    -------
-    Result
-        One ``"normalized"`` item per written image. ``summary`` has
-        ``processed``, ``skipped``, ``failed`` and ``total`` counts.
+    Args:
+        inputs (path, list of paths, or Result):
+            Images to normalize, folders searched recursively for images whose
+            path contains one of ``stains``, or an earlier result whose patches
+            of those stains are used.
+        output_dir (path):
+            Normalized images go to ``<output_dir>/stain_normalization/<name>/``,
+            where ``<name>`` joins the patch's relative path with ``__``. Files
+            of the same name from an earlier run are replaced.
+        normalizer (path or Result):
+            Saved weights (``.npz``) or the result of
+            `train_stain_normalizer`. The method is taken from the
+            training result, or from a ``<method>_weights.npz`` filename, and
+            otherwise from ``method``. Required.
+        config (StainConfig, optional):
+            Complete settings, or give fields as keywords (``resume=True``).
 
-    Examples
-    --------
-    >>> import rocqipath as rp
-    >>> rp.normalize_stain("patches/", "results/", normalizer="weights/macenko_weights.npz")  # doctest: +SKIP
+    Returns:
+        Result:
+            One ``"normalized"`` item per image written or kept, with
+            ``source`` set to its input. Patches from an earlier result keep
+            their ``magnification`` and ``meta`` (stain, patch ID, ...), so the
+            result can be passed on to other workflows. ``summary`` has the counts
+            ``processed``, ``skipped``, ``failed`` and ``total``, and
+            ``failed_files``.
+
+    Raises:
+        TypeError:
+            If ``normalizer`` is not given.
+        ExtractionError:
+            If no image is found, every image fails, or the weights are missing
+            or were fitted with another method.
+        DependencyError:
+            If TIAToolbox is not installed.
+        ValueError:
+            If two input images would get the same output file.
+
+    Examples:
+        >>> import rocqipath as rp
+        >>> rp.normalize_stain("patches/", "results/", normalizer="weights/macenko_weights.npz")  # doctest: +SKIP
+
     """
-    from rocqipath.stain.batch import output_paths, run_stain_normalization_apply
-    from rocqipath.stain.config import NORMALIZER_TYPES
+    from rocqipath.tools.stain.batch import output_paths, run_stain_normalization_apply
+    from rocqipath.tools.stain.config import NORMALIZER_TYPES
 
     if normalizer is None:
         raise TypeError("normalize_stain() needs normalizer= (weights file or training result)")
@@ -519,12 +616,20 @@ def normalize_stain(
         prefix = weights.name.split("_weights", 1)[0].lower()
         if weights.name.lower().endswith("_weights.npz") and prefix in NORMALIZER_TYPES:
             config = config.replace(method=prefix)
-    images = _paths(_matching_stains(inputs, config.stains))
+    given = {Path(item.path): item for item in _matching_stains(inputs, config.stains)}
+    images = list(given)
     summary = run_stain_normalization_apply(images, str(output_dir), config, weights)
     items = [
-        Item(sample_id=path.parent.name, role="normalized", path=path)
-        for _source, path in output_paths(images, config.stains, str(output_dir))
-        if path.exists()
+        Item(
+            sample_id=path.parent.name,
+            role="normalized",
+            path=path,
+            magnification=given[source].magnification if source in given else None,
+            source=source,
+            meta=dict(given[source].meta) if source in given else {},
+        )
+        for source, path in output_paths(images, config.stains, str(output_dir))
+        if str(source) not in summary["failed_files"]
     ]
     return items, summary
 
@@ -533,82 +638,108 @@ def normalize_stain(
 
 
 @workflow(
-    "count_cells",
-    config=CountCellsConfig,
-    extra="cellcount",
-    inputs=InputSpec(kind="IHC slides or a folder of them", roles=("aligned", "region", "core")),
+    "quantify_ihc",
+    config=QuantifyIHCConfig,
+    extra="cellpose",
+    inputs=InputSpec(kind="IHC slides or a folder of them", roles=("aligned", "region", "core", "normalized")),
 )
-def count_cells(
+def quantify_ihc(
     inputs: List[Item],
     output_dir: Path,
     *,
-    config: CountCellsConfig,
+    config: QuantifyIHCConfig,
     compare_to: Optional[PathLike] = None,
 ) -> Outputs:
-    """Count DAB-positive (brown) cells on IHC slides.
+    """IHC quantification: positive and negative cells on DAB-stained slides.
 
-    Each slide is read at ``target_magnification`` in ``patch_size`` tiles;
-    tiles with enough tissue are counted independently and the counts,
-    tissue area and density are summed per slide. With ``compare_to``, two
-    slides (e.g. real and predicted IHC) are counted on the same grid and
-    compared, with per-patch figures and an Excel sheet.
+    Each slide is read at ``target_magnification`` in ``patch_size`` tiles. In
+    every tile with enough tissue the Cellpose model outlines all cells, and each
+    cell is called positive when the mean optical density of its brown (DAB) stain
+    reaches ``dab_threshold``. Positive cells, negative cells, their percentage,
+    the tissue area and the density of positive cells are added up per slide.
+    ``detector="threshold"`` works without a model but finds positive cells only.
+    The docstring of ``rocqipath.analysis.ihc.quantifier`` explains both methods
+    and their limits.
 
-    Parameters
-    ----------
-    inputs : path, list of paths, or Result
-        One slide, several slides, a folder of slides, or an earlier
-        result whose aligned slides, regions or cores are counted.
-    output_dir : path
-        Results go to ``<output_dir>/cell_counting/``.
-    compare_to : path, optional
-        A second slide to compare against the single input slide.
-    config : CountCellsConfig, optional
-        Complete settings, or give fields as keywords (``label="CD8"``).
+    With ``compare_to``, two slides (e.g. real and predicted IHC) are analysed on
+    the same tiles and compared in an Excel sheet. The real slide's numbers are
+    those of analysing it alone; predicted cells also count where only the
+    prediction has tissue.
 
-    Returns
-    -------
-    Result
-        One ``"count"`` item per results JSON and ``"figure"`` items for
-        comparison plots. ``summary["results"]`` lists each slide's counts;
-        in comparison mode ``summary["result"]`` holds the paired counts.
+    A folder and a list of slides behave the same: a slide that cannot be
+    analysed is listed in ``summary["failed"]`` and the others go on. Slides with
+    the same file name (such as ``region_001.tif`` of two slides) get their
+    parent folder's name in front, so no result replaces another. A later run
+    into the same ``output_dir`` does replace results of the same name.
 
-    Examples
-    --------
-    >>> import rocqipath as rp
-    >>> result = rp.count_cells("cd8_slides/", "results/", label="CD8", source_magnification=40)  # doctest: +SKIP
-    >>> [r["total_positive"] for r in result.summary["results"]]  # doctest: +SKIP
-    [1520, 877]
+    Args:
+        inputs (path, list of paths, or Result):
+            One slide, several slides, a folder of slides, or an earlier
+            result whose aligned slides, regions, cores or stain-normalized
+            images are analysed. The magnification recorded in an earlier result
+            is used unless ``source_magnification`` is given.
+        output_dir (path):
+            Results go to ``<output_dir>/ihc_quantification/``.
+        compare_to (path, optional):
+            A second slide to compare against the single input slide. Output is
+            named ``<input>_vs_<second>`` after the file stems, so use another
+            ``output_dir`` for each prediction with the same file name.
+        config (QuantifyIHCConfig, optional):
+            Complete settings, or give fields as keywords (``label="CD8"``).
+
+    Returns:
+        Result:
+            A ``"count"`` item for each results JSON and Excel file, a ``"cells"``
+            item for each table of cells, a ``"figure"`` item for each tile figure,
+            and a ``"summary"`` item for the JSON listing all slides (folders and
+            lists).
+            ``summary["results"]`` lists each slide's numbers;
+            in comparison mode ``summary["result"]`` holds the paired numbers.
+            Their keys are described on ``IHCQuantifier.quantify_slide`` and
+            ``quantify_slide_pair``. ``summary["failed"]`` lists slides that could
+            not be analysed, with the reason.
+
+    Raises:
+        ExtractionError:
+            If there is no slide, or no slide could be analysed.
+        ImportError:
+            If ``detector="cellpose"`` and the ``cellpose`` extra is not
+            installed.
+        FileNotFoundError:
+            If ``cellpose_weights_path`` does not exist.
+        ValueError:
+            If ``compare_to`` is used with more than one input, the two slides
+            differ in size at ``target_magnification``, or the objective of one
+            of them is unknown or below ``target_magnification``.
+        PIL.UnidentifiedImageError:
+            If one of the two slides of a comparison cannot be read.
+
+    Examples:
+        >>> import rocqipath as rp
+        >>> result = rp.quantify_ihc("cd8_slides/", "results/", label="CD8", source_magnification=40)  # doctest: +SKIP
+        >>> [r["percent_positive"] for r in result.summary["results"]]  # doctest: +SKIP
+        [12.4, 30.1]
+
     """
-    from rocqipath.counting.counter import PositiveCellCounter
-    from rocqipath.io.output import safe_name
+    from rocqipath.analysis.ihc.quantifier import IHCQuantifier
 
-    counter = PositiveCellCounter(config, output_dir=str(output_dir))
     paths = _paths(inputs)
+    if compare_to is not None and (len(paths) != 1 or paths[0].is_dir()):
+        raise ValueError("compare_to= compares one slide with one slide; pass a single input file")
+    quantifier = IHCQuantifier(config, output_dir=str(output_dir))
     if compare_to is not None:
-        if len(paths) != 1 or paths[0].is_dir():
-            raise ValueError("compare_to= compares one slide with one slide; pass a single input file")
-        result = counter.count_slide_pair(
-            str(paths[0]),
-            str(compare_to),
-            label=config.label,
-            save_plots=config.save_plots,
-            max_plots=config.max_plots,
-            dpi=config.dpi,
+        result = quantifier.quantify_slide_pair(
+            str(paths[0]), str(compare_to), source_magnification=inputs[0].magnification
         )
-        summary: Dict[str, Any] = {"result": result}
-        names = [f"{paths[0].stem}_vs_{Path(compare_to).stem}"]
-    elif len(paths) == 1 and paths[0].is_dir():
-        summary = {"results": counter.count_batch(str(paths[0]), label=config.label)}
+        summary: Dict[str, Any] = {"result": result, "failed": []}
     else:
-        summary = {"results": [counter.count_slide(str(p), label=config.label) for p in paths]}
-    if compare_to is None:
-        names = [Path(result["slide"]).stem for result in summary["results"]]
-    root = output_dir / "cell_counting"
+        known = {Path(item.path): item.magnification for item in inputs if item.magnification}
+        summary = {"results": quantifier.quantify_batch(paths, magnifications=known), "failed": quantifier.failed}
+    root = output_dir / "ihc_quantification"  # holds only the batch JSON; each slide has a subfolder
     items: List[Item] = []
-    for name in names:  # only this run's folders; the root may hold earlier runs
-        for path in _files(root / safe_name(name), suffixes=None):
-            role = "figure" if path.suffix.lower() == ".png" else "count"
-            items.append(Item(sample_id=path.parent.name, role=role, path=path))
+    for path in quantifier.outputs:
+        role = "summary" if path.parent == root else {".png": "figure", ".csv": "cells"}.get(path.suffix, "count")
+        items.append(Item(sample_id=path.parent.name, role=role, path=path))
     return items, summary
 
 
@@ -627,29 +758,46 @@ def compare(inputs: List[Item], output_dir: Path, *, config: CompareConfig) -> O
     Saves one full-view figure with the three slides side by side, plus
     zoomed crops of the same box in all three at each requested anchor and
     zoom, and optionally random tissue crops (with their coordinates in a
-    JSON sidecar). Existing figures are kept, so interrupted runs resume.
+    JSON sidecar). Running again with the same slides and settings keeps the
+    PNG figures that exist, so interrupted runs resume; figures of other slides
+    or settings under the same name are replaced. Use one folder or
+    ``figure_name`` per case.
 
-    Parameters
-    ----------
-    inputs : list of three paths, or one manifest JSON
-        ``[he, ground_truth, prediction]`` image paths, or a case manifest
-        whose ``stains`` hold ``gt_he``, ``gt_ihc`` and ``prediction_ihc``.
-    output_dir : path
-        Figures go directly into this folder, named after ``figure_name``.
-    config : CompareConfig, optional
-        Complete settings, or give fields as keywords (``zooms=["20x"]``).
+    For crops, the three images must show the same field on the same pixel grid,
+    e.g. an H&E, its aligned IHC and a prediction made from it. They are read with
+    Pillow (TIFF, PNG, JPEG), so scanner formats such as ``.ndpi`` must be
+    exported first.
 
-    Returns
-    -------
-    Result
-        One ``"figure"`` item per saved figure.
+    Args:
+        inputs (list of three paths, or one manifest JSON):
+            ``[he, ground_truth, prediction]`` image paths, or a case manifest
+            whose ``stains`` hold the paths ``gt_he``, ``gt_ihc`` and
+            ``prediction_ihc``. Relative paths start at the working directory.
+        output_dir (path):
+            Figures go directly into this folder, named after ``figure_name``.
+        config (CompareConfig, optional):
+            Complete settings, or give fields as keywords (``zooms=["20x"]``).
 
-    Examples
-    --------
-    >>> import rocqipath as rp
-    >>> rp.compare(["he.tif", "cd8.tif", "cd8_pred.tif"], "figures/", dpi=300)  # doctest: +SKIP
+    Returns:
+        Result:
+            One ``"figure"`` item per file of this run: the figures and, with
+            random crops, the coordinates JSON. ``summary["figures"]`` is their
+            number.
+
+    Raises:
+        SlideNotFoundError:
+            If an image named in the manifest does not exist. A missing direct
+            path raises ``FileNotFoundError``, its base class.
+        ValueError:
+            If ``inputs`` is neither form, the manifest is incomplete, or the
+            image sizes differ by more than 5% while crops are drawn.
+
+    Examples:
+        >>> import rocqipath as rp
+        >>> rp.compare(["he.tif", "cd8.tif", "cd8_pred.tif"], "figures/", dpi=300)  # doctest: +SKIP
+
     """
-    from rocqipath.viz.comparison import visualize_side_by_side
+    from rocqipath.visualization.comparison import visualize_side_by_side
 
     given = _paths(inputs)
     if len(given) == 1 and given[0].suffix.lower() == ".json":
@@ -661,26 +809,8 @@ def compare(inputs: List[Item], output_dir: Path, *, config: CompareConfig) -> O
         paths = [str(p) for p in given]
     else:
         raise ValueError("compare expects [he, ground_truth, prediction] or one manifest JSON")
-    visualize_side_by_side(
-        *paths,
-        str(output_dir / config.figure_name),
-        config.dpi,
-        config.title_reference,
-        config.title_truth,
-        config.title_prediction,
-        regions=list(config.regions),
-        zoom_sizes=config.zoom_sizes(),
-        n_random_rois=config.random_rois,
-        roi_seed=config.roi_seed,
-        add_scale_bars=config.scale_bars,
-        mpp=config.mpp,
-    )
-    stem = Path(config.figure_name).stem
-    items = [
-        Item(sample_id=Path(paths[0]).stem, role="figure", path=path)
-        for path in sorted(output_dir.iterdir())
-        if path.is_file() and path.name.startswith(stem)
-    ]
+    figures = visualize_side_by_side(*paths, output_dir / config.figure_name, config)
+    items = [Item(sample_id=Path(paths[0]).stem, role="figure", path=path) for path in figures]
     return items, {"figures": len(items)}
 
 
@@ -696,60 +826,81 @@ def overlay_markers(inputs: List[Item], output_dir: Path, *, config: OverlayConf
     Each case folder holds one subfolder of patches per marker with the
     same filenames. For every shared filename, each marker's stain is
     turned into a colored mask and the combinations in ``config`` are
-    rendered as composite and/or grid figures.
+    rendered as composite and/or grid figures. Patches must already be
+    aligned and equal in size.
 
-    Parameters
-    ----------
-    inputs : path
-        One case folder, or a folder whose subfolders are cases.
-    output_dir : path
-        Figures go to ``<output_dir>/visualization/<case>/``.
-    config : OverlayConfig
-        Markers and combinations to draw; these have no defaults.
+    A marker is found by its hue. The default range fits brown (DAB) stains;
+    give H&E its own range, as in the example. When a marker is not found on
+    any patch of a case, a warning is logged and the marker is listed in
+    ``summary["empty_markers"]``.
 
-    Returns
-    -------
-    Result
-        One ``"figure"`` item per saved figure. ``summary`` has
-        ``patches_processed`` and ``figures_saved`` (per case for a batch).
+    Args:
+        inputs (path):
+            One case folder, a folder whose subfolders are cases, or a list of
+            these. Case names must differ.
+        output_dir (path):
+            Figures go to ``<output_dir>/visualization/<case>/``.
+        config (OverlayConfig):
+            Markers and combinations to draw; these have no defaults.
 
-    Examples
-    --------
-    >>> import rocqipath as rp
-    >>> rp.overlay_markers(  # doctest: +SKIP
-    ...     "case01/", "figures/",
-    ...     markers={"he": rp.MarkerProfile(color=(0, 0, 255)), "cd8": rp.MarkerProfile(color=(255, 0, 0))},
-    ...     combinations=[rp.OverlayCombo(base="he", overlays=["cd8"])],
-    ...     base_marker="he",
-    ... )
+    Returns:
+        Result:
+            One ``"figure"`` item per figure of this run, drawn now or kept.
+            ``summary`` has ``patches_processed``, ``figures_saved`` (drawn now),
+            ``empty_markers`` and ``skipped`` (why the case was left out, or
+            ``None``). For several cases it maps each case name to these.
+
+    Raises:
+        ExtractionError:
+            If no case folder is found, no case can be drawn (e.g. a marker
+            folder is missing), or the images of one patch differ in size.
+        ValueError:
+            If two cases have the same name.
+
+    Examples:
+        >>> import rocqipath as rp
+        >>> rp.overlay_markers(  # doctest: +SKIP
+        ...     "case01/", "figures/",
+        ...     markers={
+        ...         "he": rp.MarkerProfile(color=(0, 0, 255), hue_range=(110, 179)),
+        ...         "cd8": rp.MarkerProfile(color=(255, 0, 0)),
+        ...     },
+        ...     combinations=[rp.OverlayCombo(base="he", overlays=["cd8"])],
+        ... )
+
     """
     from rocqipath.io.output import safe_name
-    from rocqipath.viz.overlays import process_ihc_overlay
+    from rocqipath.utils.exceptions import ExtractionError
+    from rocqipath.visualization.overlays import find_cases, process_ihc_overlay
 
-    summary: Dict[str, Any] = {}
-    cases: List[str] = []
-    folders = _paths(inputs)
-    for folder in folders:
-        result = process_ihc_overlay(str(folder), config, str(output_dir))
-        cases.extend([folder.name] if "patches_processed" in result else result)
-        summary.update(result if len(folders) == 1 else {folder.name: result})
-    root = output_dir / "visualization"
+    found = [find_cases(folder, config) for folder in _paths(inputs)]
+    cases = [case for folder_cases, _single in found for case in folder_cases]
+    names = [safe_name(case.name) for case in cases]
+    repeated = sorted({name for name in names if names.count(name) > 1})
+    if repeated:
+        raise ValueError(f"Several cases would be written to the same folder: {', '.join(repeated)}")
+    results = process_ihc_overlay(cases, config, str(output_dir))
     items = [
         Item(sample_id=path.parent.name, role="figure", path=path)
-        for case in cases  # only this run's cases; the root may hold earlier runs
-        for path in _files(root / safe_name(case))
+        for result in results.values()
+        for path in result.pop("figures")
     ]
-    return items, summary
+    if not items:
+        reasons = "; ".join(f"{case.name}: {result['skipped']}" for case, result in results.items())
+        raise ExtractionError(f"overlay_markers drew nothing. {reasons}")
+    if len(found) == 1 and found[0][1]:
+        return items, results[cases[0]]
+    return items, {case.name: result for case, result in results.items()}
 
 
 __all__ = [
     "align",
     "compare",
-    "count_cells",
     "extract_patches",
     "extract_tissue",
     "extract_tma",
     "normalize_stain",
     "overlay_markers",
+    "quantify_ihc",
     "train_stain_normalizer",
 ]

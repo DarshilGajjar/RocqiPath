@@ -1,4 +1,21 @@
-"""Manifest JSON read, write, validation, and resume helpers."""
+"""Write and read the JSON files that describe what a workflow produced.
+
+Three kinds of manifest exist:
+
+* the *region manifest* beside every extracted region or core
+  (``region_001_manifest.json``): where on the slide it came from, its
+  magnification and its pixel size. `rocqipath.io.slide` reads it back when the
+  image is opened by a later workflow, and extraction compares it with the
+  current settings to decide whether an existing file can be kept;
+* the *slide manifest* (``<slide>_manifest.json``): the list of regions of one
+  slide;
+* the *run manifest* ``rocqipath.json`` in the output folder: settings,
+  inputs, summary and items of the latest run of each workflow. It is what
+  makes an output folder usable as the input of the next workflow.
+
+Boxes are stored twice: as fractions of the slide size and in level-0 pixels.
+
+"""
 
 from __future__ import annotations
 
@@ -8,14 +25,35 @@ from pathlib import Path
 from typing import Any, Dict
 
 
-def region_outputs_exist(region_dir: Path, tag: str) -> bool:
-    """Return whether a region's TIFF, preview, and manifest all exist."""
-    return all(
-        [
-            (region_dir / f"{tag}.tif").exists(),
-            (region_dir / f"{tag}_preview.jpg").exists(),
-            (region_dir / f"{tag}_manifest.json").exists(),
-        ]
+def region_is_current(region_dir: Path, tag: str, expected: dict[str, Any]) -> bool:
+    """Return whether an existing region is exactly what would be written now.
+
+    Files alone are not enough: after a change of slide, magnification or
+    detection settings, ``region_001.tif`` may show something else.
+
+    Args:
+        region_dir (Path):
+            Folder of the region.
+        tag (str):
+            Region file stem, for example ``region_001``.
+        expected (dict[str, Any]):
+            Manifest entries the region must have.
+
+    Returns:
+        bool:
+            ``True`` when the TIFF and preview exist and the manifest holds
+            every expected entry with the same value.
+
+    """
+    try:
+        stored = json.loads((region_dir / f"{tag}_manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (
+        (region_dir / f"{tag}.tif").is_file()
+        and (region_dir / f"{tag}_preview.jpg").is_file()
+        and isinstance(stored, dict)
+        and all(stored.get(k) == v for k, v in json.loads(json.dumps(expected)).items())
     )
 
 
@@ -32,7 +70,31 @@ def write_region_manifest(
     detection_source: str,
     extra_meta: dict[str, Any] | None = None,
 ) -> None:
-    """Write one extracted region's provenance and geometry manifest."""
+    """Write the manifest of one extracted region.
+
+    Args:
+        manifest_path (Path):
+            JSON file to write (overwritten).
+        pipeline (str):
+            Name of the producing pipeline.
+        sample_id (str):
+            Sample identifier.
+        region_number (int):
+            Index of the region within the slide.
+        source_file (str):
+            Slide the region came from.
+        rel_box (dict[str, float]):
+            Box as fractions of the slide size.
+        abs_box (dict[str, int]):
+            Box in level-0 pixels.
+        full_slide_dims (dict[str, int]):
+            Slide size in level-0 pixels.
+        detection_source (str):
+            How the region was found, e.g. a threshold or a model.
+        extra_meta (dict[str, Any] | None):
+            Extra keys merged into the top level; they override the standard keys.
+
+    """
     generated_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     manifest: dict[str, Any] = {
         "generated_at": generated_at,
@@ -60,7 +122,25 @@ def write_slide_manifest(
     regions: list[dict[str, Any]],
     extra_meta: dict[str, Any] | None = None,
 ) -> None:
-    """Write a slide-level summary for every extracted region."""
+    """Write a slide-level summary for every extracted region.
+
+    Args:
+        path (Path):
+            JSON file to write (overwritten).
+        pipeline (str):
+            Name of the producing pipeline.
+        sample_id (str):
+            Sample identifier.
+        source_file (str):
+            Slide the regions came from.
+        n_regions (int):
+            Number of regions extracted.
+        regions (list[dict[str, Any]]):
+            One summary dict per region.
+        extra_meta (dict[str, Any] | None):
+            Extra keys merged into the top level; they override the standard keys.
+
+    """
     generated_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     manifest = {
         "generated_at": generated_at,
@@ -77,7 +157,25 @@ def write_slide_manifest(
 
 
 def load_manifest(manifest_path: str) -> dict[str, Any]:
-    """Load and validate a WSI-comparison case manifest."""
+    """Load and validate a WSI-comparison case manifest.
+
+    Args:
+        manifest_path (str):
+            Case manifest JSON. Must hold ``case_id``, ``model``, ``split``,
+            ``wsi_dir`` and ``stains`` with ``gt_he``, ``gt_ihc`` and
+            ``prediction_ihc``.
+
+    Returns:
+        dict[str, Any]:
+            The parsed manifest.
+
+    Raises:
+        FileNotFoundError:
+            If the file does not exist.
+        ValueError:
+            If required keys or stains are missing.
+
+    """
     if not Path(manifest_path).is_file():
         raise FileNotFoundError(f"Manifest not found: {manifest_path}")
     with open(manifest_path, encoding="utf-8") as stream:
@@ -90,8 +188,7 @@ def load_manifest(manifest_path: str) -> dict[str, Any]:
     missing_stains = required_stains - manifest["stains"].keys()
     if missing_stains:
         raise ValueError(
-            f"Manifest stains block is incomplete. Missing: {missing_stains}. "
-            f"Have you run wsi_reconstruction.py for all three stain types?"
+            f"Manifest stains block is incomplete. Missing: {missing_stains}"
         )
     return manifest
 
@@ -129,17 +226,16 @@ def write_run_manifest(result: Any, inputs: Any = ()) -> Path:
     training and applying a stain normalizer); each workflow's latest run is
     kept under its name.
 
-    Parameters
-    ----------
-    result : rocqipath.Result
-        The finished run.
-    inputs : iterable of path
-        The inputs it consumed, recorded for provenance.
+    Args:
+        result (rocqipath.Result):
+            The finished run.
+        inputs (iterable of path):
+            The inputs it consumed, recorded for provenance.
 
-    Returns
-    -------
-    pathlib.Path
-        The manifest file.
+    Returns:
+        pathlib.Path:
+            The manifest file.
+
     """
     from rocqipath import __version__
 
@@ -181,24 +277,23 @@ def write_run_manifest(result: Any, inputs: Any = ()) -> Path:
 def read_run_manifest(folder: str | Path) -> list:
     """Read the results recorded in ``<folder>/rocqipath.json``.
 
-    Parameters
-    ----------
-    folder : str or pathlib.Path
-        A workflow output folder.
+    Args:
+        folder (str or pathlib.Path):
+            A workflow output folder.
 
-    Returns
-    -------
-    list of rocqipath.Result
-        One result per workflow run recorded there. Item paths are absolute
-        again; ``config`` is rebuilt when the workflow is registered.
+    Returns:
+        list of rocqipath.Result:
+            One result per workflow run recorded there. Item paths are absolute
+            again; ``config`` is rebuilt when the workflow is registered.
 
-    Raises
-    ------
-    FileNotFoundError
-        If the folder has no run manifest.
-    ValueError
-        If the manifest uses an unknown schema version.
+    Raises:
+        FileNotFoundError:
+            If the folder has no run manifest.
+        ValueError:
+            If the manifest uses an unknown schema version.
+
     """
+    import rocqipath.api  # noqa: F401  (fills WORKFLOWS, needed to rebuild `config`)
     from rocqipath.registry import WORKFLOWS, Item, Result
 
     root = Path(folder).resolve()
@@ -248,7 +343,7 @@ __all__ = [
     "RUN_MANIFEST_SCHEMA",
     "load_manifest",
     "read_run_manifest",
-    "region_outputs_exist",
+    "region_is_current",
     "write_region_manifest",
     "write_run_manifest",
     "write_slide_manifest",

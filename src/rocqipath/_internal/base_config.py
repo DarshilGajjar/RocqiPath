@@ -1,9 +1,14 @@
 """Shared behavior for every typed workflow configuration.
 
-Configs are plain dataclasses that inherit `BaseConfig`. Their numpy
-docstrings are the single source of documentation: `field_help` parses
-the ``Parameters`` section so the CLI and Studio can show the same text the
-API reference renders, without repeating it in field metadata.
+Configs are plain dataclasses that inherit `BaseConfig`, which gives them
+dictionary and TOML loading, `BaseConfig.replace` with nested
+``backend__field`` overrides, and suggestions for misspelled names.
+
+Their docstrings are the single source of documentation: `field_help` parses
+the ``Args:`` section, and `field_schema` combines it with the type hints and
+defaults. The command line builds its flags from that
+schema, so a documented field needs no further code to appear there.
+
 """
 
 from __future__ import annotations
@@ -13,6 +18,7 @@ import difflib
 import inspect
 import re
 import sys
+import textwrap
 import types
 import typing
 from dataclasses import MISSING, asdict, fields, is_dataclass
@@ -22,14 +28,9 @@ from typing import Any, Dict, List, Mapping, Type, TypeVar
 
 ConfigT = TypeVar("ConfigT", bound="BaseConfig")
 
-#: Field metadata marking a setting most users never change. Generated
-#: interfaces (CLI ``--help``, Studio forms) hide it behind "advanced".
+#: Field metadata marking a setting most users never change; the command line
+#: lists it only with ``--help-all``.
 ADVANCED = {"advanced": True}
-
-#: Field metadata for settings that name local files or pass arbitrary
-#: objects through to a backend. They stay available from Python and the
-#: CLI but Studio never accepts them from the browser.
-LOCAL_ONLY = {"advanced": True, "local_only": True}
 
 #: Separator for nested overrides: ``valis__max_acceptable_error_um=5``.
 NESTED_SEPARATOR = "__"
@@ -45,6 +46,7 @@ class BaseConfig:
         ``AlignConfig.filename_pattern`` from the role names, or
         ``ExtractPatchesConfig.stride`` from ``patch_size``). Replaying the
         original arguments keeps such fields in sync after a change.
+
         """
         instance = super().__new__(cls)
         names = [f.name for f in fields(cls) if f.init] if is_dataclass(cls) else []
@@ -56,15 +58,14 @@ class BaseConfig:
     def to_dict(self) -> Dict[str, Any]:
         """Serialize this config and nested dataclasses.
 
-        Returns
-        -------
-        dict
-            Recursively converted field names and values.
+        Returns:
+            dict:
+                Recursively converted field names and values.
 
-        Raises
-        ------
-        TypeError
-            If a subclass is not a dataclass.
+        Raises:
+            TypeError:
+                If a subclass is not a dataclass.
+
         """
         if not is_dataclass(self):
             raise TypeError("BaseConfig subclasses must be dataclasses")
@@ -80,20 +81,18 @@ class BaseConfig:
         Nested configs may be given as dictionaries; they are converted to
         their declared config class.
 
-        Parameters
-        ----------
-        values : mapping
-            Field-name mapping passed to the dataclass constructor.
+        Args:
+            values (mapping):
+                Field-name mapping passed to the dataclass constructor.
 
-        Returns
-        -------
-        BaseConfig
-            Instance of the concrete ``cls``.
+        Returns:
+            BaseConfig:
+                Instance of the concrete ``cls``.
 
-        Raises
-        ------
-        TypeError
-            If ``values`` contains an unknown field.
+        Raises:
+            TypeError:
+                If ``values`` contains an unknown field.
+
         """
         declared = {field.name for field in fields(cls) if field.init}
         unknown = sorted(set(values) - declared)
@@ -109,15 +108,14 @@ class BaseConfig:
     def from_toml(cls: Type[ConfigT], path: str | Path) -> ConfigT:
         """Load a config from a TOML file whose keys are field names.
 
-        Parameters
-        ----------
-        path : str or pathlib.Path
-            TOML file. Nested configs are TOML tables, e.g. ``[valis]``.
+        Args:
+            path (str or pathlib.Path):
+                TOML file. Nested configs are TOML tables, e.g. ``[valis]``.
 
-        Returns
-        -------
-        BaseConfig
-            Instance of the concrete ``cls``.
+        Returns:
+            BaseConfig:
+                Instance of the concrete ``cls``.
+
         """
         if sys.version_info >= (3, 11):
             import tomllib
@@ -129,21 +127,19 @@ class BaseConfig:
     def replace(self: ConfigT, **overrides: Any) -> ConfigT:
         """Return a copy with some fields changed and validation re-run.
 
-        Parameters
-        ----------
-        **overrides
-            Field values to change. Nested fields use a double underscore,
-            for example ``valis__max_acceptable_error_um=5.0``.
+        Args:
+            **overrides:
+                Field values to change. Nested fields use a double underscore,
+                for example ``valis__max_acceptable_error_um=5.0``.
 
-        Returns
-        -------
-        BaseConfig
-            A new, validated instance of the same class.
+        Returns:
+            BaseConfig:
+                A new, validated instance of the same class.
 
-        Raises
-        ------
-        TypeError
-            If a key names no field. The message suggests the closest name.
+        Raises:
+            TypeError:
+                If a key names no field. The message suggests the closest name.
+
         """
         declared = {field.name for field in fields(self) if field.init}
         direct: Dict[str, Any] = {}
@@ -161,13 +157,10 @@ class BaseConfig:
             if isinstance(current, Mapping):
                 current = nested_config_fields(type(self))[head].from_dict(current)
             direct[head] = current.replace(**values)
-        recorded = getattr(self, "_init_values", None)
-        if recorded is None:  # e.g. unpickled: fall back to current values
-            recorded = {f.name: getattr(self, f.name) for f in fields(self) if f.init}
-        values = dict(recorded)
+        values = dict(self._init_values)
         # Fields assigned after construction differ from a rebuild of the
         # recorded arguments; keep them so `replace` does not undo the edit.
-        baseline = type(self).from_dict(recorded)
+        baseline = type(self).from_dict(self._init_values)
         for f in fields(self):
             if f.init and getattr(self, f.name) != getattr(baseline, f.name):
                 values[f.name] = getattr(self, f.name)
@@ -177,10 +170,10 @@ class BaseConfig:
     def describe(self) -> list[tuple[str, Any]]:
         """Return display-ready fields in declaration order.
 
-        Returns
-        -------
-        list of tuple of (str, object)
-            Title-cased labels paired with current values.
+        Returns:
+            list of tuple of (str, object):
+                Title-cased labels paired with current values.
+
         """
         return [
             (field.name.replace("_", " ").title(), getattr(self, field.name))
@@ -205,7 +198,18 @@ def _type_hints(cls: type) -> Dict[str, Any]:
 
 
 def nested_config_fields(cls: type) -> Dict[str, Type["BaseConfig"]]:
-    """Map each field holding a nested config to that config's class."""
+    """Map each field holding a nested config to that config's class.
+
+    Args:
+        cls (type):
+            Config class to inspect.
+
+    Returns:
+        Dict[str, Type['BaseConfig']]:
+            Field name mapped to the ``BaseConfig`` subclass found in its type hint
+            (directly or inside ``Optional``/``Union``). Plain fields are absent.
+
+    """
     nested: Dict[str, Type[BaseConfig]] = {}
     for name, hint in _type_hints(cls).items():
         for candidate in (hint, *typing.get_args(hint)):
@@ -214,34 +218,40 @@ def nested_config_fields(cls: type) -> Dict[str, Type["BaseConfig"]]:
     return nested
 
 
-_SECTION = re.compile(r"^(\w[\w ]*)\n-{3,}\s*$", re.M)
-_ENTRY = re.compile(r"^(\w+(?:\s*,\s*\w+)*)\s*:\s*(.*)$")
-
-
-def _parameters_section(doc: str) -> str:
-    doc = inspect.cleandoc(doc or "")
-    sections = list(_SECTION.finditer(doc))
-    for index, match in enumerate(sections):
-        if match.group(1).strip() == "Parameters":
-            end = sections[index + 1].start() if index + 1 < len(sections) else len(doc)
-            return doc[match.end() : end]
-    return ""
+_ARGS_HEADER = re.compile(r"^Args:[ \t]*$", re.M)
+_ARGS_ENTRY = re.compile(r"^(\w+(?:\s*,\s*\w+)*)\s*(?:\(.*\))?\s*:\s*(.*)$")
 
 
 def docstring_parameters(obj: Any) -> Dict[str, str]:
-    """Parse the numpy ``Parameters`` section of any object's docstring."""
-    return _parse_parameters(obj.__doc__ or "")
+    """Parse the ``Args:`` section of any object's docstring.
 
+    Args:
+        obj (Any):
+            Object whose ``__doc__`` is read.
 
-def _parse_parameters(doc: str) -> Dict[str, str]:
+    Returns:
+        dict:
+            Parameter name mapped to its description, empty without an
+            ``Args:`` section.
+
+    """
+    doc = inspect.cleandoc(obj.__doc__ or "")
+    header = _ARGS_HEADER.search(doc)
+    if header is None:
+        return {}
+    section = []
+    for line in doc[header.end() :].lstrip("\n").splitlines():
+        if line.strip() and not line.startswith((" ", "\t")):
+            break  # the next section
+        section.append(line)
     help_text: Dict[str, List[str]] = {}
     current: List[str] = []
-    for line in _parameters_section(doc).splitlines():
-        entry = _ENTRY.match(line)
-        if entry and not line.startswith((" ", "\t")):
+    for line in textwrap.dedent("\n".join(section)).splitlines():
+        entry = _ARGS_ENTRY.match(line)
+        if entry:
             current = [name.strip() for name in entry.group(1).split(",")]
             for name in current:
-                help_text[name] = []
+                help_text[name] = [entry.group(2)]
         else:
             for name in current:
                 help_text[name].append(line[4:] if line.startswith("    ") else line.strip())
@@ -250,33 +260,41 @@ def _parse_parameters(doc: str) -> Dict[str, str]:
 
 @lru_cache(maxsize=None)
 def field_help(cls: type) -> Dict[str, str]:
-    """Parse the numpy ``Parameters`` sections documenting a config's fields.
+    """Parse the ``Args:`` sections documenting a config's fields.
 
     Base classes are read first, so a subclass inherits the documentation of
     fields it does not redescribe. An entry may name several fields
-    (``tif_tile, tif_pyramid : bool``).
+    (``tif_tile, tif_pyramid (bool):``).
 
-    Parameters
-    ----------
-    cls : type
-        Config class whose docstring documents each field.
+    Args:
+        cls (type):
+            Config class whose docstring documents each field.
 
-    Returns
-    -------
-    dict
-        Field name mapped to its full description, paragraphs separated
-        by blank lines. Fields without documentation are absent.
+    Returns:
+        dict:
+            Field name mapped to its full description, paragraphs separated
+            by blank lines. Fields without documentation are absent.
+
     """
     merged: Dict[str, str] = {}
     for klass in reversed(cls.__mro__):
-        if klass is object or "__doc__" not in vars(klass):
-            continue
-        merged.update(_parse_parameters(klass.__doc__))
+        if klass is not object:
+            merged.update(docstring_parameters(klass))
     return merged
 
 
 def summary_line(text: str) -> str:
-    """Return the first paragraph of ``text`` as one line."""
+    """Return the first paragraph of ``text`` as one line.
+
+    Args:
+        text (str):
+            Text whose first blank-line-separated paragraph is wanted.
+
+    Returns:
+        str:
+            The first paragraph with all whitespace runs collapsed to single spaces.
+
+    """
     paragraph = text.strip().split("\n\n", 1)[0]
     return " ".join(paragraph.split())
 
@@ -313,9 +331,8 @@ def _item_info(hint: Any) -> Dict[str, Any]:
     return info
 
 
-def _choices(hint: Any, metadata: Mapping[str, Any]) -> list | None:
-    if "choices" in metadata:
-        return list(metadata["choices"])
+def _choices(hint: Any) -> list | None:
+    """Return the values of a ``Literal`` hint (also inside ``Optional``), else ``None``."""
     for candidate in (hint, *typing.get_args(hint)):
         if typing.get_origin(candidate) is typing.Literal:
             return list(typing.get_args(candidate))
@@ -335,22 +352,20 @@ def _default(field: dataclasses.Field) -> Any:
 
 
 def field_schema(cls: Type[BaseConfig]) -> List[Dict[str, Any]]:
-    """Describe every field for generated interfaces (CLI flags, Studio forms).
+    """Describe every field for the generated command line.
 
-    Parameters
-    ----------
-    cls : type
-        A `BaseConfig` dataclass.
+    Args:
+        cls (type):
+            A `BaseConfig` dataclass.
 
-    Returns
-    -------
-    list of dict
-        One entry per field with ``name``, ``type`` (``bool``, ``int``,
-        ``float``, ``str``, ``choice``, ``list``, ``mapping``, ``config`` or
-        ``object``), ``default``, ``required``, ``choices``, ``advanced``,
-        ``local_only``,
-        ``help`` (first paragraph) and ``doc`` (full description). Nested
-        configs carry their own schema under ``fields``.
+    Returns:
+        list of dict:
+            One entry per field with ``name``, ``type`` (``bool``, ``int``,
+            ``float``, ``str``, ``choice``, ``list``, ``mapping``, ``config`` or
+            ``object``), ``default``, ``choices``, ``advanced`` and
+            ``help`` (first paragraph). Nested
+            configs carry their own schema under ``fields``.
+
     """
     hints = _type_hints(cls)
     docs = field_help(cls)
@@ -363,12 +378,9 @@ def field_schema(cls: Type[BaseConfig]) -> List[Dict[str, Any]]:
             "name": field.name,
             "type": _type_name(hint),
             "default": _default(field),
-            "required": field.default is MISSING and field.default_factory is MISSING,  # type: ignore[misc]
-            "choices": _choices(hint, field.metadata),
+            "choices": _choices(hint),
             "advanced": bool(field.metadata.get("advanced", False)),
-            "local_only": bool(field.metadata.get("local_only", False)),
             "help": summary_line(docs.get(field.name, "")),
-            "doc": docs.get(field.name, ""),
         }
         if entry["type"] == "list":
             entry.update(_item_info(hint))
@@ -380,7 +392,6 @@ def field_schema(cls: Type[BaseConfig]) -> List[Dict[str, Any]]:
 
 __all__ = [
     "ADVANCED",
-    "LOCAL_ONLY",
     "NESTED_SEPARATOR",
     "BaseConfig",
     "docstring_parameters",

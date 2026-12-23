@@ -1,13 +1,13 @@
-"""The workflow registry behind ``rp.<workflow>()``, the CLI and Studio.
+"""The workflow registry behind ``rp.<workflow>()`` and the command line.
 
 Every workflow is an ordinary function decorated with `workflow`. The
 decorator gives all workflows the same calling convention::
 
     result = rp.<name>(inputs, output_dir, *, config=None, **overrides)
 
-and records the workflow in `WORKFLOWS`, which the command line and
-Studio read to build their commands and forms. Adding a workflow therefore
-means writing one decorated function; see ``docs/contributing``.
+and records the workflow in `WORKFLOWS`, which the command line
+reads to build its commands. Adding a workflow therefore
+means writing one decorated function; see `workflow` for an example.
 
 The decorator handles, for every workflow:
 
@@ -19,7 +19,8 @@ The decorator handles, for every workflow:
 * resolving ``inputs`` (paths, earlier results, or output folders) into
   `Item` objects, checking that each exists;
 * creating ``output_dir``, recording the run in ``rocqipath.json`` there,
-  and returning a `Result`.
+  closing the run's log file, and returning a `Result`.
+
 """
 
 from __future__ import annotations
@@ -39,22 +40,22 @@ from rocqipath._internal.base_config import BaseConfig, summary_line
 class Item:
     """One file a workflow produced, described well enough to feed the next.
 
-    Parameters
-    ----------
-    sample_id : str
-        Patient, block, core or slide identifier the file belongs to.
-    role : str
-        What the file is, e.g. ``"region"``, ``"core"``, ``"aligned"``,
-        ``"reference"``, ``"patch"``, ``"normalized"``, ``"weights"``,
-        ``"count"`` or ``"figure"``.
-    path : pathlib.Path
-        Absolute path to the file or folder.
-    magnification : float, optional
-        Objective magnification of the pixels in ``path``, when known.
-    source : pathlib.Path, optional
-        Input file this item was derived from.
-    meta : dict
-        Workflow-specific details (region boxes, stain, patch IDs, ...).
+    Args:
+        sample_id (str):
+            Patient, block, core or slide identifier the file belongs to.
+        role (str):
+            What the file is, e.g. ``"region"``, ``"core"``, ``"aligned"``,
+            ``"reference"``, ``"patch"``, ``"normalized"``, ``"weights"``,
+            ``"count"`` or ``"figure"``.
+        path (pathlib.Path):
+            Absolute path to the file or folder.
+        magnification (float, optional):
+            Objective magnification of the pixels in ``path``, when known.
+        source (pathlib.Path, optional):
+            Input file this item was derived from.
+        meta (dict):
+            Workflow-specific details (region boxes, stain, patch IDs, ...).
+
     """
 
     sample_id: str
@@ -72,21 +73,21 @@ class Result:
     Iterating a result yields its `Item` objects. ``summary`` holds
     the workflow's own numbers, such as region counts or cell counts.
 
-    Parameters
-    ----------
-    workflow : str
-        Registered workflow name.
-    output_dir : pathlib.Path
-        Folder the workflow wrote into.
-    items : tuple of Item
-        Every produced file, in a stable order.
-    summary : dict
-        Workflow-specific results; documented on each workflow.
-    config : BaseConfig or None
-        The exact settings used (``None`` when read back from a manifest
-        of an unregistered workflow).
-    manifest_path : pathlib.Path, optional
-        The run manifest describing this result on disk, when written.
+    Args:
+        workflow (str):
+            Registered workflow name.
+        output_dir (pathlib.Path):
+            Folder the workflow wrote into.
+        items (tuple of Item):
+            Every produced file, in a stable order.
+        summary (dict):
+            Workflow-specific results; documented on each workflow.
+        config (BaseConfig or None):
+            The exact settings used (``None`` when read back from a manifest
+            of an unregistered workflow).
+        manifest_path (pathlib.Path, optional):
+            The run manifest describing this result on disk, when written.
+
     """
 
     workflow: str
@@ -97,8 +98,38 @@ class Result:
     manifest_path: Optional[Path] = None
 
     def by_role(self, role: str) -> List[Item]:
-        """Return the items whose ``role`` equals ``role``."""
+        """Return the items whose ``role`` equals ``role``.
+
+        Args:
+            role (str):
+                Role to select, e.g. ``aligned``.
+
+        Returns:
+            List[Item]:
+                Matching items in their original order.
+
+        """
         return [item for item in self.items if item.role == role]
+
+    @property
+    def warning(self) -> str:
+        """Which inputs failed although the run finished, or ``""`` when none did.
+
+        Read from ``summary["failed"]``, which workflows fill with names,
+        ``{"case_id", "reason"}`` records or a plain count. The command line
+        shows this text, so a partly failed batch does not look complete.
+
+        """
+        failed = self.summary.get("failed")
+        if not failed:
+            return ""
+        if isinstance(failed, int):
+            return f"{failed} input(s) failed; see the log"
+        names = [
+            f"{entry['case_id']} ({entry['reason']})" if isinstance(entry, dict) else str(entry)
+            for entry in failed
+        ]
+        return f"{len(names)} input(s) failed: {'; '.join(names)}"
 
     def __iter__(self) -> Iterator[Item]:
         """Iterate over produced items."""
@@ -113,13 +144,13 @@ class Result:
 class InputSpec:
     """Describe what a workflow accepts as ``inputs``.
 
-    Parameters
-    ----------
-    kind : str
-        Human-readable description used in help text, e.g.
-        ``"whole-slide images"``.
-    roles : tuple of str
-        Item roles accepted from a previous workflow's output.
+    Args:
+        kind (str):
+            Human-readable description used in help text, e.g.
+            ``"whole-slide images"``.
+        roles (tuple of str):
+            Item roles accepted from a previous workflow's output.
+
     """
 
     kind: str = "files"
@@ -130,20 +161,20 @@ class InputSpec:
 class Workflow:
     """A registered workflow.
 
-    Parameters
-    ----------
-    name : str
-        Registry and command name (``extract_tissue``).
-    function : callable
-        The public function users call.
-    config : type
-        Its `rocqipath._internal.base_config.BaseConfig` class.
-    extra : str
-        The ``pip install rocqipath[<extra>]`` extra it needs.
-    inputs : InputSpec
-        What ``inputs`` may contain.
-    options : tuple of str
-        Extra keyword arguments besides config fields (e.g. ``compare_to``).
+    Args:
+        name (str):
+            Registry and command name (``extract_tissue``).
+        function (callable):
+            The public function users call.
+        config (type):
+            Its `rocqipath._internal.base_config.BaseConfig` class.
+        extra (str):
+            The ``pip install rocqipath[<extra>]`` extra it needs.
+        inputs (InputSpec):
+            What ``inputs`` may contain.
+        options (tuple of str):
+            Extra keyword arguments besides config fields (e.g. ``compare_to``).
+
     """
 
     name: str
@@ -201,24 +232,55 @@ def workflow(
     returns ``(items, summary)``. Keyword-only parameters of the decorated
     function (other than ``config``) become the workflow's extra options.
 
-    Parameters
-    ----------
-    name : str
-        Unique registry name, also used as the CLI command.
-    config : type
-        Config dataclass for this workflow.
-    extra : str
-        Name of the optional-dependency extra the workflow needs.
-    inputs : InputSpec, optional
-        Accepted inputs.
+    Args:
+        name (str):
+            Unique registry name, also used as the CLI command.
+        config (type):
+            Config dataclass for this workflow.
+        extra (str):
+            Name of the optional-dependency extra the workflow needs.
+        inputs (InputSpec, optional):
+            Accepted inputs.
 
-    Returns
-    -------
-    callable
-        Decorator producing the public function.
+    Returns:
+        callable:
+            Decorator producing the public function.
+
+    Examples:
+        >>> from dataclasses import dataclass
+        >>> from rocqipath._internal.base_config import BaseConfig
+        >>> @dataclass
+        ... class ListFilesConfig(BaseConfig):
+        ...     \"\"\"Settings.
+        ...
+        ...     Args:
+        ...         suffix (str):
+        ...             Only files ending in this are listed.
+        ...     \"\"\"
+        ...     suffix: str = ".svs"
+        >>> @workflow("list_files", config=ListFilesConfig, extra="viz")  # doctest: +SKIP
+        ... def list_files(inputs, output_dir, *, config):
+        ...     \"\"\"List the input files with one suffix.\"\"\"
+        ...     items = [item for item in inputs if item.path.suffix == config.suffix]
+        ...     return items, {"count": len(items)}
+        >>> list_files("slide.svs", "out/", suffix=".svs").summary  # doctest: +SKIP
+        {'count': 1}
+
     """
 
     def decorate(implementation: Implementation) -> Callable[..., Result]:
+        """Register ``implementation`` and return its public wrapper.
+
+        Args:
+            implementation (Implementation):
+                Function ``(inputs, output_dir, *, config, **options)`` returning
+                ``(items, summary)``.
+
+        Returns:
+            Callable[..., Result]:
+                The public wrapper; registering a name twice raises ``ValueError``.
+
+        """
         signature = inspect.signature(implementation)
         options = tuple(
             parameter.name
@@ -229,6 +291,25 @@ def workflow(
 
         @functools.wraps(implementation)
         def public(inputs, output_dir, *, config=None, **overrides) -> Result:
+            """Run the workflow: merge settings, resolve inputs, write the run manifest.
+
+            Args:
+                inputs:
+                    Input path(s) or a previous ``Result``; missing paths raise
+                    ``FileNotFoundError``.
+                output_dir:
+                    Output folder; created if missing.
+                config:
+                    Full config object; must be the workflow's config class.
+                **overrides:
+                    Workflow options and config fields (``nested__field`` for nested
+                    configs). Unknown names raise ``TypeError`` with a spelling hint.
+
+            Returns:
+                Result:
+                    The result, with ``manifest_path`` set to the written run manifest.
+
+            """
             passed = {key: overrides.pop(key) for key in list(overrides) if key in options}
             unknown = [
                 key for key in overrides
@@ -245,8 +326,7 @@ def workflow(
                 )
             if overrides:
                 chosen = chosen.replace(**overrides)
-            out = Path(output_dir).expanduser().resolve()
-            out.mkdir(parents=True, exist_ok=True)
+            from rocqipath._internal.logging import close_log_files, hide_warnings
             from rocqipath.io.inputs import resolve_inputs
             from rocqipath.io.manifest import write_run_manifest
 
@@ -254,7 +334,13 @@ def workflow(
                 resolved = resolve_inputs(inputs, input_spec.roles)
             except FileNotFoundError as exc:
                 raise FileNotFoundError(f"{name}: {exc}") from None
-            items, summary = implementation(resolved, out, config=chosen, **passed)
+            out = Path(output_dir).expanduser().resolve()
+            out.mkdir(parents=True, exist_ok=True)
+            try:
+                with hide_warnings():
+                    items, summary = implementation(resolved, out, config=chosen, **passed)
+            finally:
+                close_log_files(out)
             result = Result(
                 workflow=name,
                 output_dir=out,
@@ -288,10 +374,10 @@ def workflow(
 def list_workflows() -> List[Workflow]:
     """Return every registered workflow in registration order.
 
-    Returns
-    -------
-    list of Workflow
-        Name, summary, config class, required extra and accepted inputs.
+    Returns:
+        list of Workflow:
+            Name, summary, config class, required extra and accepted inputs.
+
     """
     import rocqipath.api  # noqa: F401  (registers the built-in workflows)
 
@@ -301,10 +387,18 @@ def list_workflows() -> List[Workflow]:
 def get_workflow(name: str) -> Workflow:
     """Look up a workflow by name, accepting ``extract-tissue`` spelling.
 
-    Raises
-    ------
-    KeyError
-        If no workflow has that name; the message suggests the closest one.
+    Args:
+        name (str):
+            Workflow name; dashes are read as underscores.
+
+    Returns:
+        Workflow:
+            The registered workflow.
+
+    Raises:
+        KeyError:
+            If no workflow has that name; the message suggests the closest one.
+
     """
     import rocqipath.api  # noqa: F401
 
@@ -319,19 +413,28 @@ def get_workflow(name: str) -> Workflow:
 def run(name: str, inputs: Any, output_dir: Any, **params: Any) -> Result:
     """Run a workflow by name.
 
-    Parameters
-    ----------
-    name : str
-        Registered workflow name (``"align"``, ``"count-cells"``, ...).
-    inputs, output_dir
-        Passed to the workflow unchanged.
-    **params
-        ``config=`` and/or field overrides and workflow options.
+    Args:
+        name (str):
+            Registered workflow name (``"align"``, ``"quantify-ihc"``, ...).
+        inputs (Any):
+            Passed to the workflow unchanged.
+        output_dir (Any):
+            Passed to the workflow unchanged.
+        **params:
+            ``config=`` and/or field overrides and workflow options.
 
-    Returns
-    -------
-    Result
-        The workflow's result.
+    Returns:
+        Result:
+            The workflow's result.
+
+    Raises:
+        KeyError:
+            If no workflow has that name.
+
+    Examples:
+        >>> import rocqipath as rp
+        >>> rp.run("quantify-ihc", "slide.svs", "results/", label="CD8")  # doctest: +SKIP
+
     """
     return get_workflow(name).function(inputs, output_dir, **params)
 

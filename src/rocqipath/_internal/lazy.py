@@ -1,8 +1,9 @@
 """Lazy attribute loading for package ``__init__`` modules.
 
 Packages list their public names and the submodule defining each. Nothing is
-imported until a name is first used, so ``import rocqipath.alignment`` (or
+imported until a name is first used, so ``import rocqipath.tools.registration`` (or
 its lightweight ``config`` module) never loads OpenCV, libvips or VALIS.
+
 """
 
 from __future__ import annotations
@@ -16,21 +17,26 @@ def lazy_exports(
 ) -> Tuple[Callable[[str], object], Callable[[], List[str]], List[str]]:
     """Build ``__getattr__``, ``__dir__`` and ``__all__`` for a package.
 
-    Parameters
-    ----------
-    package : str
-        The package's ``__name__``.
-    exports : dict
-        Public name mapped to the module that defines it, either absolute
-        (``"rocqipath.io.slide"``) or relative to ``package`` (``".slide"``).
+    Args:
+        package (str):
+            The package's ``__name__``.
+        exports (dict):
+            Public name mapped to the module that defines it, either absolute
+            (``"rocqipath.io.slide"``) or relative to ``package`` (``".slide"``).
 
-    Returns
-    -------
-    tuple
-        ``(__getattr__, __dir__, __all__)`` to assign in the package.
+    Returns:
+        tuple:
+            ``(__getattr__, __dir__, __all__)`` to assign in the package.
+
+    Examples:
+        >>> __getattr__, __dir__, __all__ = lazy_exports(__name__, {"open_slide": "rocqipath.io.slide"})
+        >>> __all__
+        ['open_slide']
+
     """
 
     def __getattr__(name: str) -> object:
+        """Import and cache a public name on first use."""
         try:
             module_name = exports[name]
         except KeyError:
@@ -40,6 +46,7 @@ def lazy_exports(
         return value
 
     def __dir__() -> List[str]:
+        """List the public names without importing them."""
         return sorted(exports)
 
     return __getattr__, __dir__, sorted(exports)
